@@ -1439,7 +1439,10 @@ class small_string_buffer
         if (count > core_type::internal_buffer_size() || _core.get_core_type() != 0)
             return false;
         if (count != 0) std::memmove(_core.internal.data, source, count);
-        _core.internal.internal_size = static_cast<uint8_t>(count);
+        #pragma GCC diagnostic push
+        #pragma GCC diagnostic ignored "-Wconversion"
+        _core.internal.internal_size = static_cast<uint8_t>(count & 0x3FU);
+        #pragma GCC diagnostic pop
         if constexpr (NullTerminated) _core.internal.data[count] = '\0';
         return true;
     }

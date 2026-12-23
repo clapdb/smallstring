@@ -1135,7 +1135,7 @@ class small_string_buffer
               .buffer_size = static_cast<size_type>(AlignUpTo<8>(size + core_type::median_long_buffer_header_size())),
               .core_type = CoreType::Median};
         }
-        constexpr size_t kMaxAlignedLongSize = max_aligned_long_buffer_size();
+        [[maybe_unused]] constexpr size_t kMaxAlignedLongSize = max_aligned_long_buffer_size();
         SMALLSTRING_CHECK(size <= kMaxAlignedLongSize);
         const uint64_t aligned = AlignUpTo<8>(size + core_type::median_long_buffer_header_size());
         SMALLSTRING_CHECK(aligned <= std::numeric_limits<size_type>::max());

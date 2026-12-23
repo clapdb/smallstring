@@ -1101,6 +1101,18 @@ class small_string_buffer
 
    protected:
     /**
+     * @brief Maximum string size whose 8-byte aligned long buffer size still fits in size_type
+     * @return Maximum representable string size for CoreType::Long
+     */
+    [[nodiscard, gnu::always_inline]] consteval static inline auto max_aligned_long_buffer_size() noexcept -> size_t {
+        constexpr size_t kMaxAlignedBuffer = static_cast<size_t>(std::numeric_limits<size_type>::max() & ~size_type{7});
+        constexpr size_t kMaxAlignedByHeader =
+          kMaxAlignedBuffer - static_cast<size_t>(core_type::median_long_buffer_header_size());
+        constexpr size_t kMaxLongSize = static_cast<size_t>(core_type::max_long_buffer_size());
+        return kMaxAlignedByHeader < kMaxLongSize ? kMaxAlignedByHeader : kMaxLongSize;
+    }
+
+    /**
      * @brief Determines optimal buffer size and type for a given string size
      * @param size Required string capacity
      * @return Buffer configuration with type (Internal/Short/Median/Long) and aligned size
@@ -1123,9 +1135,11 @@ class small_string_buffer
               .buffer_size = static_cast<size_type>(AlignUpTo<8>(size + core_type::median_long_buffer_header_size())),
               .core_type = CoreType::Median};
         }
-        SMALLSTRING_CHECK(size <= core_type::max_long_buffer_size());
-        return {.buffer_size = static_cast<size_type>(AlignUpTo<8>(size + core_type::median_long_buffer_header_size())),
-                .core_type = CoreType::Long};
+        constexpr size_t kMaxAlignedLongSize = max_aligned_long_buffer_size();
+        SMALLSTRING_CHECK(size <= kMaxAlignedLongSize);
+        const uint64_t aligned = AlignUpTo<8>(size + core_type::median_long_buffer_header_size());
+        SMALLSTRING_CHECK(aligned <= std::numeric_limits<size_type>::max());
+        return {.buffer_size = static_cast<size_type>(aligned), .core_type = CoreType::Long};
     }
 
     /**
@@ -1138,11 +1152,11 @@ class small_string_buffer
     [[nodiscard, gnu::always_inline]] constexpr static inline auto calculate_new_buffer_size(size_t size,
                                                                                              float growth) noexcept
       -> buffer_type_and_size<size_type> {
-        const auto max_size = static_cast<size_t>(core_type::max_long_buffer_size());
-        SMALLSTRING_CHECK(size <= max_size);
+        constexpr size_t kMaxAlignedLongSize = max_aligned_long_buffer_size();
+        SMALLSTRING_CHECK(size <= kMaxAlignedLongSize);
         const double grown_d = static_cast<double>(size) * static_cast<double>(growth);
         const size_t grown =
-          (grown_d >= static_cast<double>(max_size)) ? max_size : static_cast<size_t>(grown_d);
+          (grown_d >= static_cast<double>(kMaxAlignedLongSize)) ? kMaxAlignedLongSize : static_cast<size_t>(grown_d);
         return calculate_new_buffer_size(grown < size ? size : grown);
     }
 

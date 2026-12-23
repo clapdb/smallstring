@@ -321,3 +321,45 @@ TEST_CASE("smallstring boundary transitions") {
         CHECK(external.size() <= 128);  // Implementation detail - small strings might not be fully moved
     }
 }
+
+namespace {
+template <bool NullTerminated>
+struct BufferProbe
+    : small::small_string_buffer<char, small::malloc_core, std::char_traits<char>, std::allocator<char>, NullTerminated>
+{
+    using Base = small::small_string_buffer<char, small::malloc_core, std::char_traits<char>, std::allocator<char>,
+                                            NullTerminated>;
+    using Base::calculate_new_buffer_size;
+    using Base::max_aligned_long_buffer_size;
+};
+}  // namespace
+
+TEST_CASE("calculate_new_buffer_size long buffer alignment clamping") {
+    SUBCASE("null-terminated long buffer growth clamps without uint32_t wrap") {
+        using Probe = BufferProbe<true>;
+        constexpr uint32_t kMaxAlignedBuffer = 0xFFFFFFF8U;  // 4294967288
+        CHECK(Probe::max_aligned_long_buffer_size() == kMaxAlignedBuffer - 9U);
+
+        const auto grown = Probe::calculate_new_buffer_size(2200000000UL, 3.0F);
+        CHECK(grown.core_type == small::CoreType::Long);
+        CHECK(grown.buffer_size == kMaxAlignedBuffer);
+
+        const auto exact_max = Probe::calculate_new_buffer_size(Probe::max_aligned_long_buffer_size());
+        CHECK(exact_max.core_type == small::CoreType::Long);
+        CHECK(exact_max.buffer_size == kMaxAlignedBuffer);
+    }
+
+    SUBCASE("non-null-terminated long buffer growth clamps without uint32_t wrap") {
+        using Probe = BufferProbe<false>;
+        constexpr uint32_t kMaxAlignedBuffer = 0xFFFFFFF8U;  // 4294967288
+        CHECK(Probe::max_aligned_long_buffer_size() == kMaxAlignedBuffer - 8U);
+
+        const auto grown = Probe::calculate_new_buffer_size(2200000000UL, 3.0F);
+        CHECK(grown.core_type == small::CoreType::Long);
+        CHECK(grown.buffer_size == kMaxAlignedBuffer);
+
+        const auto exact_max = Probe::calculate_new_buffer_size(Probe::max_aligned_long_buffer_size());
+        CHECK(exact_max.core_type == small::CoreType::Long);
+        CHECK(exact_max.buffer_size == kMaxAlignedBuffer);
+    }
+}

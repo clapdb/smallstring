@@ -1,0 +1,172 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Bridges rutlang-ai/safecpp (checked_arithmetic, byte_span, trap) into
+// smallstring with zero C++ stdlib runtime dependencies, full -fno-exceptions
+// compatibility, and cold-path trap checks.
+
+#pragma once
+
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
+#include <stdexcept>
+
+#if !defined(SMALLSTRING_USE_SAFECPP) && defined(RE2_USE_SAFECPP)
+#define SMALLSTRING_USE_SAFECPP 1
+#endif
+
+#if !defined(SMALLSTRING_ENABLE_FMT)
+#define SMALLSTRING_ENABLE_FMT 1
+#endif
+
+#if defined(SMALLSTRING_USE_SAFECPP)
+#include "safecpp/byte_span.h"
+#include "safecpp/checked_arithmetic.h"
+#include "safecpp/integer_types.h"
+#include "safecpp/trap.h"
+#endif
+
+namespace small::safe {
+
+[[noreturn, gnu::cold, gnu::noinline]] inline void trap() noexcept {
+#if defined(SMALLSTRING_USE_SAFECPP)
+    SAFECPP_TRAP("smallstring invariant violation");
+#elif defined(__GNUC__) || defined(__clang__)
+    __builtin_trap();
+#else
+    std::abort();
+#endif
+}
+
+[[nodiscard, gnu::always_inline]] constexpr auto checked_add_size(
+    std::size_t a, std::size_t b, std::size_t* out) noexcept -> bool {
+#if defined(SMALLSTRING_USE_SAFECPP)
+    return !safecpp::add_overflow(a, b, out);
+#elif defined(__GNUC__) || defined(__clang__)
+    return !__builtin_add_overflow(a, b, out);
+#else
+    if (b > (std::numeric_limits<std::size_t>::max)() - a) {
+        return false;
+    }
+    *out = a + b;
+    return true;
+#endif
+}
+
+[[nodiscard, gnu::always_inline]] constexpr auto checked_sub_size(
+    std::size_t a, std::size_t b, std::size_t* out) noexcept -> bool {
+#if defined(SMALLSTRING_USE_SAFECPP)
+    return !safecpp::sub_overflow(a, b, out);
+#elif defined(__GNUC__) || defined(__clang__)
+    return !__builtin_sub_overflow(a, b, out);
+#else
+    if (b > a) {
+        return false;
+    }
+    *out = a - b;
+    return true;
+#endif
+}
+
+[[nodiscard, gnu::always_inline]] constexpr auto checked_mul_size(
+    std::size_t a, std::size_t b, std::size_t* out) noexcept -> bool {
+#if defined(SMALLSTRING_USE_SAFECPP)
+    return !safecpp::mul_overflow(a, b, out);
+#elif defined(__GNUC__) || defined(__clang__)
+    return !__builtin_mul_overflow(a, b, out);
+#else
+    if (a != 0 && b > (std::numeric_limits<std::size_t>::max)() / a) {
+        return false;
+    }
+    *out = a * b;
+    return true;
+#endif
+}
+
+[[nodiscard, gnu::always_inline]] constexpr auto checked_add_u64(
+    std::uint64_t a, std::uint64_t b, std::uint64_t* out) noexcept -> bool {
+#if defined(SMALLSTRING_USE_SAFECPP)
+    return !safecpp::add_overflow(a, b, out);
+#elif defined(__GNUC__) || defined(__clang__)
+    return !__builtin_add_overflow(a, b, out);
+#else
+    if (b > (std::numeric_limits<std::uint64_t>::max)() - a) {
+        return false;
+    }
+    *out = a + b;
+    return true;
+#endif
+}
+
+[[nodiscard, gnu::always_inline]] inline auto checked_add_or_trap(
+    std::size_t a, std::size_t b) noexcept -> std::size_t {
+    std::size_t out = 0;
+    if (!checked_add_size(a, b, &out)) [[unlikely]] {
+        trap();
+    }
+    return out;
+}
+
+[[nodiscard, gnu::always_inline]] inline auto checked_sub_or_trap(
+    std::size_t a, std::size_t b) noexcept -> std::size_t {
+    std::size_t out = 0;
+    if (!checked_sub_size(a, b, &out)) [[unlikely]] {
+        trap();
+    }
+    return out;
+}
+
+[[nodiscard, gnu::always_inline]] inline auto checked_mul_or_trap(
+    std::size_t a, std::size_t b) noexcept -> std::size_t {
+    std::size_t out = 0;
+    if (!checked_mul_size(a, b, &out)) [[unlikely]] {
+        trap();
+    }
+    return out;
+}
+
+[[nodiscard, gnu::always_inline]] inline auto checked_alloc(void* ptr) noexcept -> void* {
+    if (ptr == nullptr) [[unlikely]] {
+        trap();
+    }
+    return ptr;
+}
+
+}  // namespace small::safe
+
+#if defined(SMALLSTRING_USE_SAFECPP)
+#define SMALLSTRING_CHECK(cond)                                    \
+    do {                                                           \
+        if (!(cond)) [[unlikely]] {                                \
+            SAFECPP_TRAP("smallstring check failed: %s", #cond);   \
+        }                                                          \
+    } while (0)
+#else
+#define SMALLSTRING_CHECK(cond) assert((cond))
+#endif
+
+#if defined(__cpp_exceptions)
+#define SMALLSTRING_THROW_OUT_OF_RANGE(msg) throw std::out_of_range(msg)
+#define SMALLSTRING_THROW_LENGTH_ERROR(msg) throw std::length_error(msg)
+#define SMALLSTRING_THROW_LOGIC_ERROR(msg) throw std::logic_error(msg)
+#define SMALLSTRING_THROW_INVALID_ARGUMENT(msg) throw std::invalid_argument(msg)
+#else
+#define SMALLSTRING_THROW_OUT_OF_RANGE(msg) ::small::safe::trap()
+#define SMALLSTRING_THROW_LENGTH_ERROR(msg) ::small::safe::trap()
+#define SMALLSTRING_THROW_LOGIC_ERROR(msg) ::small::safe::trap()
+#define SMALLSTRING_THROW_INVALID_ARGUMENT(msg) ::small::safe::trap()
+#endif

@@ -43,7 +43,13 @@ module;
 // specialises fmt::formatter, and it is the one heavy header that has to stay in this fragment. The
 // note at the top of include/smallstring.hpp explains why it is never an `import fmt;`, and asserts
 // the FMT_ATTACH_TO_GLOBAL_MODULE that lets a textual read here meet an imported fmt elsewhere.
+#if !defined(SMALLSTRING_ENABLE_FMT) || SMALLSTRING_ENABLE_FMT
 #include <fmt/format.h>
+#endif
+
+#if defined(SMALLSTRING_USE_SAFECPP) || defined(RE2_USE_SAFECPP)
+#include "safecpp_smallstring.hpp"
+#endif
 
 export module smallstring;
 

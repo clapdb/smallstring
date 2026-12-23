@@ -51,10 +51,36 @@ OPTION(CODE_COVERAGE
        "build with code coverage, only work in DEBUG"
         OFF
         )
+option(SMALLSTRING_SAFECPP "Enable rutlang-ai/safecpp hardening" OFF)
+set(SMALLSTRING_SAFECPP_DIR "" CACHE PATH "Path to local rutlang-ai/safecpp checkout")
+option(SMALLSTRING_ENABLE_FMT "Enable fmt::formatter and fmt-based to_small_string helpers" ON)
 
 set(SMALL_SOURCE_DIR ${CMAKE_CURRENT_LIST_DIR})
 include_directories(SYSTEM ${SMALL_SOURCE_DIR}/doctest/)
 include_directories(${SMALL_SOURCE_DIR}/)
+
+if(NOT SMALLSTRING_ENABLE_FMT)
+    add_compile_definitions(SMALLSTRING_ENABLE_FMT=0)
+endif()
+
+if(SMALLSTRING_SAFECPP)
+    if(SMALLSTRING_SAFECPP_DIR)
+        set(_smallstring_safecpp_include "${SMALLSTRING_SAFECPP_DIR}/include")
+    else()
+        include(FetchContent)
+        FetchContent_Declare(
+            smallstring_safecpp
+            GIT_REPOSITORY https://github.com/rutlang-ai/safecpp.git
+            GIT_TAG        main
+            GIT_SHALLOW    TRUE
+        )
+        FetchContent_MakeAvailable(smallstring_safecpp)
+        set(_smallstring_safecpp_include "${smallstring_safecpp_SOURCE_DIR}/include")
+    endif()
+    include_directories("${_smallstring_safecpp_include}")
+    add_compile_definitions(SMALLSTRING_USE_SAFECPP=1)
+    message(STATUS "smallstring safecpp hardening enabled: ${_smallstring_safecpp_include}")
+endif()
 
 ## code coverage
 

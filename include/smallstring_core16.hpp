@@ -132,8 +132,9 @@ struct malloc_core
     static constexpr uint32_t kCapacityMask32 = kExternalFlag32 - 1U;
     static constexpr uint32_t kMaxSize = kCapacityMask32 - (NullTerminated ? 1U : 0U);
 
-    // 4-byte bounded size in [0, max_size()], enforcing ext.size <= ext_capacity() <= max_size().
-    using bounded_size_type = safe::range_u32<0, uint64_t{kMaxSize} + 1ULL>;
+    // 4-byte bounded size in [0, kCapacityMask32] (exact 31-bit mask domain), so
+    // ext_capacity_range() proves bounds with zero runtime branches/traps.
+    using bounded_size_type = safe::range_u32<0, uint64_t{kCapacityMask32} + 1ULL>;
     static_assert(sizeof(bounded_size_type) == 4, "bounded_size_type must be 4 bytes");
     static_assert(std::is_trivially_copyable_v<bounded_size_type>);
 
@@ -179,7 +180,7 @@ struct malloc_core
     }
 
     [[nodiscard, gnu::always_inline]] auto ext_capacity_range() const noexcept -> bounded_size_type {
-        return safe::make_range_u32_or_trap<0, uint64_t{kMaxSize} + 1ULL>(ext_capacity());
+        return safe::range_from_masked_u32<kCapacityMask32>(ext.cap_and_flag);
     }
 
     [[nodiscard, gnu::always_inline]] auto ext_size() const noexcept -> size_type {
@@ -264,12 +265,28 @@ struct malloc_core
         }
     }
 
+    [[gnu::always_inline]] void clear_and_term() noexcept {
+        if (is_external()) {
+            ext.size = bounded_size_type{};
+            if constexpr (NullTerminated) {
+                ext.ptr[0] = '\0';
+            }
+        } else {
+            bytes[15] = 0U;
+            if constexpr (NullTerminated) {
+                inl.data[0] = '\0';
+            }
+        }
+    }
+
     [[gnu::always_inline]] void increase_size_and_term(size_type delta) noexcept {
         if (is_external()) {
-            const size_type next = safe::checked_add_u32_or_trap(ext_size(), delta);
-            set_external_size(next);
+            const auto next = ext.size + safe::range_from_u32(delta);
+            if (!ext.size.try_set_at_most(next, ext_capacity_range())) [[unlikely]] {
+                safe::trap();
+            }
             if constexpr (NullTerminated) {
-                ext.ptr[next] = '\0';
+                ext.ptr[ext_size()] = '\0';
             }
         } else {
             set_internal_size(safe::checked_add_u32_or_trap(inl.size_and_flag, delta));
@@ -278,13 +295,32 @@ struct malloc_core
 
     [[gnu::always_inline]] void decrease_size_and_term(size_type delta) noexcept {
         if (is_external()) {
-            const size_type next = safe::checked_sub_u32_or_trap(ext_size(), delta);
-            set_external_size(next);
+            const auto next = ext.size - safe::range_from_u32(delta);
+            if (!ext.size.try_set(next.value())) [[unlikely]] {
+                safe::trap();
+            }
             if constexpr (NullTerminated) {
-                ext.ptr[next] = '\0';
+                ext.ptr[ext_size()] = '\0';
             }
         } else {
             set_internal_size(safe::checked_sub_u32_or_trap(inl.size_and_flag, delta));
+        }
+    }
+
+    [[gnu::always_inline]] void pop_back_and_term() noexcept {
+        if (is_external()) {
+            if (!ext.size.try_decrement()) [[unlikely]] {
+                safe::trap();
+            }
+            if constexpr (NullTerminated) {
+                ext.ptr[ext_size()] = '\0';
+            }
+        } else {
+            const size_type next = safe::checked_sub_u32_or_trap(inl.size_and_flag, 1U);
+            bytes[15] = safe::narrow_or_trap<uint8_t>(next);
+            if constexpr (NullTerminated) {
+                inl.data[next] = '\0';
+            }
         }
     }
 
@@ -479,9 +515,8 @@ class small_string_buffer
     [[nodiscard, gnu::always_inline]] auto prepare_append(size_type count) -> Char* {
         if (_core.is_external()) {
             const size_type old_size = _core.ext_size();
-            const size_t next_size = safe::checked_add_or_trap(old_size, count);
-            if (next_size <= _core.ext_capacity()) [[likely]] {
-                _core.set_external_size(safe::narrow_or_trap<size_type>(next_size));
+            const auto next = _core.ext.size + safe::range_from_u32(count);
+            if (_core.ext.size.try_set_at_most(next, _core.ext_capacity_range())) [[likely]] {
                 Char* dst = _core.ext.ptr + old_size;
                 if constexpr (NullTerminated) {
                     dst[count] = '\0';
@@ -502,7 +537,10 @@ class small_string_buffer
         }
         grow_for_append(count);
         const size_type old_size = _core.ext_size();
-        _core.set_external_size(safe::checked_add_u32_or_trap(old_size, count));
+        const auto next = _core.ext.size + safe::range_from_u32(count);
+        if (!_core.ext.size.try_set_at_most(next, _core.ext_capacity_range())) [[unlikely]] {
+            safe::trap();
+        }
         Char* dst = _core.ext.ptr + old_size;
         if constexpr (NullTerminated) {
             dst[count] = '\0';
@@ -583,6 +621,8 @@ class small_string_buffer
         return _core.get_capacity_and_size();
     }
 
+    [[gnu::always_inline]] inline void clear_buffer() noexcept { _core.clear_and_term(); }
+    [[gnu::always_inline]] inline void pop_back_one() noexcept { _core.pop_back_and_term(); }
     [[gnu::always_inline]] inline void increase_size(size_type delta) noexcept { _core.increase_size_and_term(delta); }
     [[gnu::always_inline]] inline void set_size(size_type new_size) noexcept { _core.set_size_and_term(new_size); }
     [[gnu::always_inline]] inline void decrease_size(size_type delta) noexcept { _core.decrease_size_and_term(delta); }

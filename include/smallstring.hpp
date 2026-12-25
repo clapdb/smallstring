@@ -463,7 +463,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
 
     // --- Modifiers ---
 
-    constexpr void clear() noexcept { buffer_type::set_size(0); }
+    constexpr void clear() noexcept { buffer_type::clear_buffer(); }
 
     constexpr auto insert(size_t index, size_t count, Char ch) -> basic_small_string& {
         if (count == 0) [[unlikely]] {
@@ -609,7 +609,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
 
     [[gnu::always_inline]] inline void push_back(Char c) { *buffer_type::prepare_append(1U) = c; }
 
-    void pop_back() { buffer_type::decrease_size(1); }
+    void pop_back() { buffer_type::pop_back_one(); }
 
     constexpr auto append(size_t count, Char c) -> basic_small_string& {
         if (count == 0) [[unlikely]] {
@@ -662,7 +662,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
             size_t offset = 0;
             const bool aliased = safe::checked_sub_size(source_address, buffer_address, &offset) &&
                 (offset < old_size || (NullTerminated && offset == old_size));
-            buffer_type::allocate_more(size_type_count);
+            buffer_type::grow_for_append(size_type_count);
             if (aliased) {
                 s = buffer_type::get_buffer() + offset;
             }

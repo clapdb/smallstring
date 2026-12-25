@@ -1184,6 +1184,8 @@ class tiny_string_buffer
 
     // increase the size, and won't change the capacity, so the internal/exteral'type or ptr will not change
     // you should always call the allocate_new_external_buffer first, then call this function
+    [[gnu::always_inline]] inline void clear_buffer() noexcept { set_size(0); }
+    [[gnu::always_inline]] inline void pop_back_one() noexcept { decrease_size(1); }
     [[gnu::always_inline]] inline void increase_size(size_type delta) noexcept {
 #ifndef NDEBUG
         auto origin_core_type = _core.get_core_type();

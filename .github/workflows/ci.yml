@@ -92,7 +92,7 @@ jobs:
     - name: Checkout and build rutlang-ai/safecpp Clang plugin
       run: |
         git clone https://github.com/rutlang-ai/safecpp.git "$RUNNER_TEMP/safecpp"
-        git -C "$RUNNER_TEMP/safecpp" checkout f8923a1309694d751875f62ce9c2f0e6a671e1fb
+        git -C "$RUNNER_TEMP/safecpp" checkout 5682691df28ab3ca7f03cd6bb6428e470bd8aac3
         cmake -S "$RUNNER_TEMP/safecpp" -B "$RUNNER_TEMP/safecpp/build" -G Ninja \
           -DCMAKE_C_COMPILER=clang-22 -DCMAKE_CXX_COMPILER=clang++-22 \
           -DLLVM_DIR=/usr/lib/llvm-22/lib/cmake/llvm \

@@ -16,7 +16,7 @@ cmake_minimum_required(VERSION 3.13)
 
 project(small)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(COMMON_WARNING_FLAGS "${COMMON_WARNING_FLAGS} -Wall -Werror -Wextra -Wendif-labels -Wshadow -Wunused-parameter -Wunused-variable  -Wparentheses -Wuninitialized -Wcomment -Wformat -Wimplicit-fallthrough -Wsign-conversion -Wconversion")
 
 # Disable GCC's overly aggressive static analysis warnings in release builds

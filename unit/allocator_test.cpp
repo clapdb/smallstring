@@ -369,8 +369,8 @@ TEST_CASE("smallstring resource management") {
         str.resize(10);
         capacities.push_back(str.capacity());
 
-        CHECK(capacities[0] == 6);    // empty internal string's cap
-        CHECK(capacities[1] == 7);    // "initial" will alignUp to 8, then reduce a '\0'
+        CHECK(capacities[0] == 14);   // empty 16B internal string's cap (14 + '\0')
+        CHECK(capacities[1] == 14);   // "initial" (7B) stays inline in 16B small_string
         CHECK(capacities[2] == 103);  // 100 will alignUp to 104, then reduce a '\0'
         CHECK(capacities[3] == 103);  // resize will not change capacity
 
@@ -379,7 +379,14 @@ TEST_CASE("smallstring resource management") {
         str.shrink_to_fit();
         CHECK(str.capacity() >= str.size());
         CHECK(str.capacity() <= cap_before_shrink);  // Should not increase
-        // Can't guarantee it actually shrunk (implementation-defined)
+
+        // Verify 8B tiny_string capacity progression as well
+        small::tiny_string tstr;
+        CHECK(tstr.capacity() == 6);
+        tstr = "initial";
+        CHECK(tstr.capacity() == 7);
+        tstr.reserve(100);
+        CHECK(tstr.capacity() == 103);
     }
 
     SUBCASE("memory efficiency verification") {

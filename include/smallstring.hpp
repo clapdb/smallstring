@@ -13,1522 +13,53 @@
  */
 
 #pragma once
-// smallstring reads fmt textually, always -- header-only, module consumer, module interface alike. It
-// never imports fmt, in any configuration.
-//
-// It can afford to be that blunt because fmt, if it is a module at all, has to be built with
-// FMT_ATTACH_TO_GLOBAL_MODULE: seastar reaches fmt through <fmt/format.h> in ~21 of its headers and
-// will keep doing so, so fmt's declarations must stay attached to the global module or nothing in the
-// tree links. That macro is precisely what makes textual and imported fmt the *same* entities ("you
-// can mix TUs with either importing or #including the {fmt} API" -- fmt's own words), so a textual
-// read here meets an imported fmt anywhere else in the program.
-//
-// The converse does not hold, which is why there is no `import fmt;` branch to balance this one: the
-// fmt::formatter<basic_small_string> specialisation below derives from fmt::formatter<std::string_view>,
-// and through an import that base resolves to fmt's *primary* template -- "no member named 'parse'",
-// deleted constructor. That is fmt's behaviour, not smallstring's (a TU that does nothing but
-// `import fmt;` and name fmt::formatter<std::string_view> fails identically), and it is why every
-// attempt to route this header's fmt through the module has been a bug.
+
+// Owned by module `smallstring` when the consumer builds with modules (SMALLSTRING_USE_MODULE).
+// {fmt} integration lives in `smallstring_fmt.hpp`; set SMALLSTRING_ENABLE_FMT=0 to avoid pulling
+// <fmt/format.h> into textual consumers (always skipped inside SMALLSTRING_MODULE_INTERFACE).
+
 #if !defined(SMALLSTRING_ENABLE_FMT)
 #define SMALLSTRING_ENABLE_FMT 1
 #endif
 
-#if SMALLSTRING_ENABLE_FMT && defined(STDB_USE_FMT_MODULE) && !defined(FMT_ATTACH_TO_GLOBAL_MODULE)
-#error "smallstring reads fmt textually and specialises fmt::formatter, so an fmt built as a C++20 module must be built with FMT_ATTACH_TO_GLOBAL_MODULE -- otherwise its declarations attach to module `fmt` and the textual ones here cannot match them."
-#endif
-
-// Owned by module `smallstring` when the consumer builds with modules (SMALLSTRING_USE_MODULE).
-//
-// Outside that module the include degrades to the import, so these declarations are not ALSO
-// re-declared in the global module. A header is textual everywhere or module-owned everywhere, never
-// both: mixing the two gives every type here two definitions, and nothing links.
-//
-// `import` is legal in a global module fragment, so a .cppm that reaches this header from its GMF is
-// fine. What is NOT fine is reaching it from inside an `export { }` block for the first time -- put it
-// in that module's GMF instead.
 #if defined(SMALLSTRING_USE_MODULE) && !defined(SMALLSTRING_MODULE_INTERFACE)
 
-// fmt as well, not just the import. This header has always made <fmt/format.h> visible to whoever
-// includes it, and plenty of code leans on that -- regression/string_test.cc includes only
-// smallstring.hpp and then calls fmt::format. The module cannot carry those declarations across: fmt
-// sits in its global module fragment and a GMF is not re-exported, so `import smallstring;` alone would
-// silently take fmt away from every consumer the moment SMALLSTRING_USE_MODULE is turned on.
-//
-// Keeping the include here costs nothing: it is the same <fmt/format.h> the interface unit read, and
-// under FMT_ATTACH_TO_GLOBAL_MODULE (see the top of this file) the same entities either way.
-#if SMALLSTRING_ENABLE_FMT
-#include <fmt/format.h>
-#endif
-
 import smallstring;
+
+#if SMALLSTRING_ENABLE_FMT
+#include "smallstring_fmt.hpp"
+#endif
 
 #else
 
 #ifndef SMALLSTRING_MODULE_INTERFACE
-#include <sys/types.h>
-
 #include <cassert>
+#include <cctype>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <iosfwd>
 #include <iterator>
 #include <limits>
-#include <memory>
 #include <memory_resource>
+#include <new>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 
-// This is the branch that carries the body, so it is the one that *defines* the formatter
-// specialisation -- the case the note at the top of this file is really about. Textual, always.
-#if SMALLSTRING_ENABLE_FMT
-#include <fmt/format.h>
-#endif
-
 #include "safecpp_smallstring.hpp"
-
 #endif  // !SMALLSTRING_MODULE_INTERFACE
 
+#include "smallstring_core16.hpp"
+#include "tinystring_core.hpp"
+
 namespace small {
-#ifndef Assert
-#define Assert(condition, message) assert((condition) && (message))
-#endif
-// Not an unnamed namespace: entities there have internal linkage, and a C++20 module interface
-// cannot reference an internal-linkage entity from an exported inline function or template
-// ("'kMinAlignSize' has internal linkage and cannot be referenced from an exported ...").
-namespace detail {
-inline constexpr uint64_t kMinAlignSize = 8;  // 64 bits for modern cpu
-/**
- * @brief Aligns a value up to the next multiple of N
- * @tparam N Alignment boundary (must be power of 2, >= 8)
- * @param n Value to align
- * @return Value aligned up to next N boundary
- * @note Uses bit manipulation for efficient alignment calculation
- * @note From "Hacker's Delight 2nd edition", Chapter 3
- */
-template <uint64_t N>
-[[gnu::always_inline]] constexpr auto AlignUpTo(uint64_t n) noexcept -> uint64_t {
-    // Align n to next multiple of N
-    // (from <Hacker's Delight 2rd edition>,Chapter 3.)
-    static_assert((N & (N - 1)) == 0, "AlignUpToN, N is power of 2");
-    static_assert(N >= kMinAlignSize, "AlignUpToN, N should be more than 8");  // align to 2/4 doesnt make sense
-    uint64_t sum = 0;
-    if (!safe::checked_add_u64(n, N - 1, &sum)) [[unlikely]] {
-        safe::trap();
-    }
-    return sum & static_cast<uint64_t>(-N);
-}
 
-}  // namespace detail
-
-using detail::AlignUpTo;
-using detail::kMinAlignSize;
-
-/**
- * @brief Storage strategy enumeration for small string optimization
- * @note Defines four storage modes based on string length and capacity requirements
- * @note Stored as 2-bit flag in the least significant bits of storage metadata
- * @note Ordered by capacity: Internal < Short < Median < Long
- */
-enum class CoreType : uint8_t
-{
-    /**
-     * @brief Internal storage for very small strings (up to 6-7 characters)
-     * @note Data stored directly in the string object, no heap allocation
-     * @note Most efficient for short strings, zero allocation overhead
-     */
-    Internal = 0,
-
-    /**
-     * @brief Short external storage for small strings (up to 255 characters)
-     * @note Uses external heap allocation with compact 8-byte metadata
-     * @note Capacity limited to 32 * 8 bytes, size up to 256 characters
-     */
-    Short = 1,
-
-    /**
-     * @brief Median external storage with idle capacity tracking (up to 16383 characters)
-     * @note Uses buffer header to store capacity and size information
-     * @note Tracks idle capacity for efficient append operations without reallocation
-     */
-    Median = 2,
-
-    /**
-     * @brief Long external storage for large strings (unlimited size)
-     * @note Uses buffer header with full capacity and size tracking
-     * @note Supports strings larger than 16KB with optimal memory management
-     */
-    Long = 3
-};
-
-/// @brief Constant representing the Internal core type as uint8_t
-/// @note Used for efficient type checking and storage classification
-constexpr inline auto kIsInternal = static_cast<uint8_t>(CoreType::Internal);
-
-/// @brief Constant representing the Short core type as uint8_t
-/// @note Used for efficient type checking and storage classification
-constexpr inline auto kIsShort = static_cast<uint8_t>(CoreType::Short);
-
-/// @brief Constant representing the Median core type as uint8_t
-/// @note Used for efficient type checking and storage classification
-constexpr inline auto kIsMedian = static_cast<uint8_t>(CoreType::Median);
-
-/// @brief Constant representing the Long core type as uint8_t
-/// @note Used for efficient type checking and storage classification
-constexpr inline auto kIsLong = static_cast<uint8_t>(CoreType::Long);
-
-/**
- * @brief Combines buffer size information with core type flag
- * @tparam S Size type (typically uint32_t)
- * @note Used for efficient storage of buffer metadata in 8-byte aligned structure
- */
-template <typename S>
-struct buffer_type_and_size
-{
-    S buffer_size;       ///< Total size of allocated buffer in bytes
-    CoreType core_type;  ///< Storage strategy: Internal/Short/Median/Long
-};
-
-static_assert(sizeof(buffer_type_and_size<uint32_t>) == 8);
-
-/**
- * @brief Stores string capacity and current size for external buffers
- * @tparam S Size type (typically uint32_t)
- * @note Used in buffer headers for Median and Long storage types
- * @note Capacity excludes null termination and header overhead
- */
-template <typename S>
-struct capacity_and_size
-{
-    S capacity;  ///< Maximum character capacity (excluding null terminator)
-    S size;      ///< Current number of characters in string
-};
-
-static_assert(sizeof(capacity_and_size<uint32_t>) == 8);
-
-/**
- * the struct was wrapped all of status and data / ptr.
- */
-template <typename Char, bool NullTerminated>
-struct malloc_core
-{
-    using size_type = std::uint32_t;
-    using use_std_allocator = std::true_type;
-
-    /**
-     * the internal_core will hold the data and the size, for sizeof(Char) == 1, and NullTerminated is true, the
-     * capacity = 6, or if NullTerminated is false, the capacity = 7 will be stored in the core, the buf_ptr ==
-     * c_str_ptr == data
-     *
-     * TODO: if want to support sizeof(Char) != 1, internal_core maybe to be deprecated.
-     */
-    struct internal_core
-    {
-        Char data[7];               ///< Embedded character storage (6 chars + null term or 7 chars)
-        uint8_t internal_size : 6;  ///< Current string length (0-63, but limited by data array)
-        uint8_t flag : 2;           ///< Storage type flag: must be 00 for Internal storage
-    };  // struct internal_core
-    static_assert(sizeof(internal_core) == 8);
-
-    /**
-     * the external_core will hold a pointer to the buffer, if the buffer size is less than 4k, the capacity and size
-     * will be stored in the core, the buf_ptr == c_str_ptr
-     * or store the capacity and size in the buffer head. [capacity:4B, size:4B]
-     * the c_str_ptr point to the 8 bytes after the head, the c_str_ptr - 2 is the capacity, the c_str_ptr - 1 is the
-     * size (char*)buf_ptr + 8 == c_str_ptr
-     */
-    struct external_core
-    {
-        /// Pointer to string data (48-bit addresses on modern 64-bit systems)
-        int64_t c_str_ptr : 48;  ///< Address of character data (assumes little-endian)
-
-        /**
-         * @brief Compact storage for Short buffer metadata
-         * @note Used when total capacity ≤ 256 characters
-         * @note Fits capacity and size info in remaining 16 bits of external_core
-         */
-        struct cap_and_size
-        {
-            uint8_t cap : 5;    ///< Encoded capacity: real_capacity = (cap + 1) * 8 (range: 8-256)
-            uint16_t size : 9;  ///< Current string size (max 256 characters)
-            uint8_t flag : 2;   ///< Storage type flag: must be 01 for Short storage
-        };
-
-        /**
-         * @brief Tracks available space in Median buffers
-         * @note Used when buffer capacity is between 256-16383 characters
-         * @note Capacity and size are stored in buffer header for these sizes
-         */
-        struct idle_cap
-        {
-            uint16_t idle_or_ignore : 14;  ///< Available unused capacity (max 16383 chars)
-            uint8_t flag : 2;              ///< Storage type flag: 10=Median, 11=Long
-        };
-
-        static_assert(sizeof(idle_cap) == 2);
-
-        /**
-         * @brief Union providing different views of the 16-bit metadata field
-         * @note Interpretation depends on storage type flag:
-         *       - flag=01: cap_size for Short buffers
-         *       - flag=10/11: idle for Median/Long buffers
-         *       - mask: raw 16-bit value for direct manipulation
-         */
-        union
-        {
-            idle_cap idle;          ///< Idle capacity info for Median/Long storage
-            cap_and_size cap_size;  ///< Capacity/size info for Short storage
-            uint16_t mask;          ///< Raw metadata bits for atomic operations
-        };
-
-        /**
-         * @brief Returns pointer to start of allocated buffer
-         * @return Pointer to buffer beginning (before any header data)
-         * @note For Short buffers: returns c_str_ptr directly
-         * @note For Median/Long: returns c_str_ptr minus header size
-         */
-        [[nodiscard, gnu::always_inline]] auto get_buffer_ptr() const noexcept -> Char* {
-            Assert(idle.flag > 0, "the flag should be 01 / 10 / 11");
-            if (cap_size.flag == 1) [[likely]] {
-                return reinterpret_cast<Char*>(c_str_ptr);
-            } else {
-                return reinterpret_cast<Char*>(c_str_ptr) - sizeof(struct capacity_and_size<size_type>);
-            }
-        }
-    };  // struct external_core
-
-    static_assert(sizeof(external_core) == 8);
-    /**
-     * @brief Core storage union - exactly 8 bytes for efficient operations
-     * @note All views represent the same memory location
-     * @note Storage type determined by flag bits in lower 2 positions
-     */
-    union
-    {
-        int64_t body;            ///< Raw 64-bit value for atomic operations and fast copying
-        Char init_slice[8];      ///< Initialization helper: init[7]=0 makes empty string
-        internal_core internal;  ///< Small string storage (embedded data + metadata)
-        external_core external;  ///< Large string storage (pointer + metadata)
-    };
-
-    /**
-     * @brief Calculates maximum capacity for internal (embedded) storage
-     * @return Maximum characters that can be stored internally
-     * @note Accounts for null termination and metadata overhead
-     */
-    consteval static inline auto internal_buffer_size() noexcept -> size_type {
-        if constexpr (NullTerminated) {
-            return sizeof(internal_core) - 2;
-        } else {
-            return sizeof(internal_core) - 1;
-        }
-    }
-
-    /**
-     * @brief Calculates header size for median and long external buffers
-     * @return Size of metadata header in bytes
-     * @note Header stores capacity and size information
-     */
-    consteval static inline auto median_long_buffer_header_size() noexcept -> size_type {
-        if constexpr (NullTerminated) {
-            return sizeof(struct capacity_and_size<size_type>) + 1;
-        } else {
-            return sizeof(struct capacity_and_size<size_type>);
-        }
-    }
-
-    /**
-     * @brief Returns maximum size for short buffer optimization
-     * @return Maximum capacity for short buffer type
-     * @note Short buffers use compact header encoding
-     */
-    consteval static inline auto max_short_buffer_size() noexcept -> size_type {
-        if constexpr (NullTerminated) {
-            return 255;
-        } else {
-            return 256;
-        }
-    }
-
-    /**
-     * @brief Returns maximum size for median buffer optimization
-     * @return Maximum capacity for median buffer type
-     * @note Limited by 14-bit idle capacity field (16383 characters)
-     */
-    consteval static inline auto max_median_buffer_size() noexcept -> size_type {
-        // the idle is a 14bits value, so the max idle is 2**14 - 1, the max size is 2**14 - 1 + 8
-        return (1UL << 14UL) - 1;
-    }
-
-    /**
-     * @brief Returns maximum size for long buffer type
-     * @return Maximum capacity for long buffer type
-     * @note Limited by size_type range minus header overhead
-     */
-    consteval static inline auto max_long_buffer_size() noexcept -> size_type {
-        return std::numeric_limits<size_type>::max() - median_long_buffer_header_size();
-    }
-
-    constexpr static uint8_t kInterCore = static_cast<uint8_t>(CoreType::Internal);
-    constexpr static uint8_t kShortCore = static_cast<uint8_t>(CoreType::Short);
-    constexpr static uint8_t kMedianCore = static_cast<uint8_t>(CoreType::Median);
-    constexpr static uint8_t kLongCore = static_cast<uint8_t>(CoreType::Long);
-
-    /**
-     * @brief Returns current storage type
-     * @return Core type flag (Internal=0, Short=1, Median=2, Long=3)
-     * @note Used for runtime type dispatch
-     */
-    [[nodiscard]] auto get_core_type() const -> uint8_t { return external.idle.flag; }
-
-    /**
-     * @brief Checks if string uses external (heap) storage
-     * @return true if using external buffer, false if internal
-     * @note Internal storage has flag=0, all external types have flag!=0
-     */
-    [[nodiscard, gnu::always_inline]] inline auto is_external() const noexcept -> bool { return internal.flag != 0; }
-
-    /**
-     * @brief Retrieves total buffer capacity from external buffer header
-     * @return Total allocated buffer size in bytes
-     * @note Only valid for Median and Long buffer types
-     * @note Capacity includes space for data, header, and null termination
-     */
-    [[nodiscard, gnu::always_inline]] constexpr auto capacity_from_buffer_header() const noexcept -> size_type {
-        Assert(external.idle.flag > 1, "the flag should be 10 / 11");
-        // the capacity is stored in the buffer header, the capacity is 4 bytes, and it will handle NullTerminated in
-        // allocate_new_external_buffer's logic
-        return *(reinterpret_cast<size_type*>(external.c_str_ptr) - 2);
-    }
-
-    /**
-     * @brief Calculates maximum usable capacity from external buffer header
-     * @return Maximum number of characters that can be stored in the buffer
-     * @note Only valid for Median and Long buffer types
-     * @note Subtracts header size and null termination (if enabled) from total capacity
-     * @note This is the actual usable space for string data
-     */
-    [[nodiscard, gnu::always_inline]] constexpr auto max_real_cap_from_buffer_header() const noexcept -> size_type {
-        if constexpr (NullTerminated) {
-            return capacity_from_buffer_header() - 1U - static_cast<size_type>(sizeof(struct capacity_and_size<size_type>));
-        } else {
-            return capacity_from_buffer_header() - static_cast<size_type>(sizeof(struct capacity_and_size<size_type>));
-        }
-    }
-
-    /**
-     * @brief Retrieves current string size from external buffer header
-     * @return Current number of characters in string
-     * @note Only valid for Median and Long buffer types
-     * @note Size excludes null termination character
-     */
-    [[nodiscard, gnu::always_inline]] constexpr auto size_from_buffer_header() const noexcept -> size_type {
-        Assert(external.idle.flag > 1, "the flag should be 10 / 11");
-        return *(reinterpret_cast<size_type*>(external.c_str_ptr) - 1);
-    }
-
-    /**
-     * @brief Updates string size in external buffer header
-     * @param new_size New string size to set
-     * @note Only valid for Median and Long buffer types
-     * @note Performs bounds checking in debug builds
-     */
-    [[gnu::always_inline]] constexpr auto set_size_to_buffer_header(size_type new_size) const noexcept -> void {
-        Assert(external.idle.flag > 1, "the flag should be 10 / 11");
-        // check the new_size is less than the capacity
-        Assert(capacity_from_buffer_header() > 256, "the capacity should be more than 256");
-        Assert(new_size <= max_real_cap_from_buffer_header(), "the new size should be less than the capacity");
-        *(reinterpret_cast<size_type*>(external.c_str_ptr) - 1) = new_size;
-    }
-
-    /**
-     * @brief Atomically increases string size in external buffer header
-     * @param size_to_increase Number of characters to add to current size
-     * @return New size after increase
-     * @note Only valid for Median and Long buffer types
-     * @note Verifies sufficient idle capacity exists
-     */
-    [[nodiscard, gnu::always_inline]] constexpr auto increase_size_to_buffer_header(size_type size_to_increase) noexcept
-      -> size_type {
-        Assert(external.idle.flag > 1, "the flag should be 10 / 11");
-        Assert(capacity_from_buffer_header() > 256, "the capacity should be no more than 32");
-        // Capacity check is done by caller in increase_size_and_idle_and_set_term
-        // check the new_size is less than the capacity
-        return *(reinterpret_cast<size_type*>(external.c_str_ptr) - 1) += size_to_increase;
-    }
-
-    /**
-     * @brief Atomically decreases string size in external buffer header
-     * @param size_to_decrease Number of characters to remove from current size
-     * @return New size after decrease
-     * @note Only valid for Median and Long buffer types
-     * @note Verifies decrease amount doesn't exceed current size
-     */
-    [[nodiscard, gnu::always_inline]] constexpr auto decrease_size_to_buffer_header(
-      size_type size_to_decrease) const noexcept -> size_type {
-        Assert(external.idle.flag > 1, "the flag should be 10 / 11");
-        // check the new_size is less than the capacity
-        Assert(capacity_from_buffer_header() > 256, "the capacity should be more than 256");
-        Assert(size_to_decrease <= size_from_buffer_header(),
-               "the size to decrease should be less than the current size");
-        return *(reinterpret_cast<size_type*>(external.c_str_ptr) - 1) -= size_to_decrease;
-    }
-
-    /**
-     * Retrieves the capacity and size values stored in the buffer header for medium/long strings.
-     * The capacity_and_size struct is stored before the string data in the allocated buffer.
-     * @return capacity_and_size<size_type> containing both capacity and size values
-     */
-    [[nodiscard, gnu::always_inline]] constexpr auto get_capacity_and_size_from_buffer_header() const noexcept
-      -> capacity_and_size<size_type> {
-        Assert(external.idle.flag > 1, "the flag should be 10 / 11");
-        Assert(capacity_from_buffer_header() > 256, "the capacity should be more than 256");
-        Assert(size_from_buffer_header() <= max_real_cap_from_buffer_header(),
-               "the size should be less than the max real capacity");
-        return *(reinterpret_cast<capacity_and_size<size_type>*>(external.c_str_ptr) - 1);
-    }
-
-    /**
-     * @brief Calculates remaining capacity in external buffer for Median/Long types
-     * @return Idle capacity as uint16_t (unused space in buffer)
-     * @note Only valid for Median and Long buffer types (flag > 1)
-     * @note Requires buffer capacity > 256 bytes
-     * @note Subtracts current size, header size, and null termination from total capacity
-     */
-    [[nodiscard, gnu::always_inline]] constexpr auto get_idle_capacity_from_buffer_header() const noexcept
-      -> size_type {
-        Assert(external.idle.flag > 1, "the flag should be 10 / 11");
-        Assert(capacity_from_buffer_header() > 256, "the capacity should be more than 256");
-        auto [cap, size] = get_capacity_and_size_from_buffer_header();
-        if constexpr (NullTerminated) {
-            return cap - size - 1U - static_cast<size_type>(sizeof(struct capacity_and_size<size_type>));
-        } else {
-            return cap - size - static_cast<size_type>(sizeof(struct capacity_and_size<size_type>));
-        }
-    }
-
-    /**
-     * @brief Calculates remaining capacity for all string storage types
-     * @return Number of additional characters that can be stored
-     * @note Handles all storage types: Internal (0), Short (1), Median (2), Long (3)
-     * @note For internal storage: buffer size minus current size
-     * @note For short storage: allocated capacity minus current size
-     * @note For median/long storage: delegates to get_idle_capacity_from_buffer_header
-     */
-    [[nodiscard, gnu::always_inline]] constexpr auto idle_capacity() const noexcept -> size_type {
-        auto flag = external.idle.flag;
-        // Fast path: Internal (0), Short (1), and Median (2) are direct field accesses
-        if (flag <= 2) [[likely]] {
-            switch (flag) {
-                case 0:  // internal
-                    return internal_buffer_size() - internal.internal_size;
-                case 1: {  // short
-                    Assert(external.cap_size.cap <= 32, "the cap should be no more than 32");
-                    Assert(external.cap_size.size <= 256, "the size should be no more than 256");
-                    if constexpr (NullTerminated) {
-                        return (external.cap_size.cap + 1U) * 8U - external.cap_size.size - 1U;
-                    } else {
-                        return (external.cap_size.cap + 1U) * 8U - external.cap_size.size;
-                    }
-                }
-                default:  // case 2: median - idle is cached in the core
-                    return external.idle.idle_or_ignore;
-            }
-        }
-        // Slow path: Long (3) requires memory indirection
-        Assert(flag == 3, "the flag should be 3 for long");
-        return get_idle_capacity_from_buffer_header();
-    }
-
-    /**
-     * @brief Gets the total storage capacity of the string
-     * @return Maximum number of characters that can be stored without reallocation
-     * @note Handles all storage types: Internal (0), Short (1), Median/Long (2+)
-     * @note For internal storage: returns fixed internal buffer size
-     * @note For short storage: calculates from encoded capacity field
-     * @note For median/long storage: reads from buffer header minus overhead
-     * @note Capacity excludes null termination character if NullTerminated is true
-     */
-    [[nodiscard, gnu::always_inline]] constexpr auto capacity() const noexcept -> size_type {
-        auto flag = external.idle.flag;
-        // Fast path: Internal (0) and Short (1) are direct field accesses
-        if (flag <= 1) [[likely]] {
-            if (flag == 0) {
-                return internal_buffer_size();
-            }
-            // Short storage
-            if constexpr (NullTerminated) {
-                return (external.cap_size.cap + 1U) * 8U - 1U;
-            } else {
-                return (external.cap_size.cap + 1U) * 8U;
-            }
-        }
-        // Slow path: Median/Long require memory indirection
-        if constexpr (NullTerminated) {
-            return capacity_from_buffer_header() - 1U - static_cast<size_type>(sizeof(struct capacity_and_size<size_type>));
-        } else {
-            return capacity_from_buffer_header() - static_cast<size_type>(sizeof(struct capacity_and_size<size_type>));
-        }
-    }
-
-    /**
-     * @brief Gets the current size (length) of the string
-     * @return Number of characters currently stored in the string
-     * @note Handles all storage types: Internal (0), Short (1), Median/Long (2+)
-     * @note For internal storage: reads from internal_size field
-     * @note For short storage: reads from cap_size.size field
-     * @note For median/long storage: reads from buffer header
-     * @note Size excludes null termination character
-     * @note Optimized with fast path for Internal/Short (direct field access)
-     */
-    [[nodiscard, gnu::always_inline]] constexpr auto size() const noexcept -> size_type {
-        auto flag = external.idle.flag;
-        // Fast path: Internal (0) and Short (1) are direct field accesses
-        if (flag <= 1) [[likely]] {
-            // Conditional select between internal_size and cap_size.size (compiles to cmov)
-            // When flag==0: use internal_size, when flag==1: use cap_size.size
-            return flag == 0 ? internal.internal_size : external.cap_size.size;
-        }
-        // Slow path: Median/Long require memory indirection
-        return size_from_buffer_header();
-    }
-
-    /**
-     * set_size, whithout cap changing
-     */
-    /**
-     * @brief Sets string size and updates idle capacity, with null termination
-     * @param new_size New string size to set
-     * @note Updates size in appropriate storage location based on storage type
-     * @note Automatically adds null termination when NullTerminated=true
-     * @note Updates idle capacity tracking for Median storage
-     */
-    constexpr void set_size_and_idle_and_set_term(size_type new_size) noexcept {
-        auto flag = external.idle.flag;
-        #pragma GCC diagnostic push
-        #pragma GCC diagnostic ignored "-Wconversion"
-        switch (flag) {
-            case 0: {
-                // Internal buffer, the size is stored in the internal_core
-                SMALLSTRING_CHECK(new_size <= internal_buffer_size());
-                internal.internal_size = static_cast<uint8_t>(new_size);
-                // set the terminator
-                if constexpr (NullTerminated) {
-                    SMALLSTRING_CHECK(internal.internal_size < 7);
-                    internal.data[new_size] = '\0';
-                }
-                break;
-            }
-            case 1: {
-                // Short buffer, the size is stored in the external_core
-                SMALLSTRING_CHECK(new_size <= (external.cap_size.cap + 1UL) * 8UL - (NullTerminated ? 1UL : 0UL));
-                external.cap_size.size = static_cast<uint16_t>(new_size);
-                if constexpr (NullTerminated) {
-                    reinterpret_cast<Char*>(external.c_str_ptr)[new_size] = '\0';
-                }
-                break;
-            }
-            case 2: {
-                // Median buffer, the size is stored in the buffer header, the idle_or_ignore is the idle size
-                set_size_to_buffer_header(new_size);
-                external.idle.idle_or_ignore = static_cast<uint16_t>(get_idle_capacity_from_buffer_header());
-                if constexpr (NullTerminated) {
-                    // set the terminator
-                    reinterpret_cast<Char*>(external.c_str_ptr)[new_size] = '\0';
-                }
-                break;
-            }
-            case 3: {
-                set_size_to_buffer_header(new_size);
-                if constexpr (NullTerminated) {
-                    // set the terminator
-                    reinterpret_cast<Char*>(external.c_str_ptr)[new_size] = '\0';
-                }
-            }
-        }
-        #pragma GCC diagnostic pop
-    }
-
-    /**
-     * @brief Increases string size by specified amount with idle capacity update
-     * @param size_to_increase Number of characters to add to current size
-     * @note Validates sufficient idle capacity exists before increasing
-     * @note Updates idle capacity tracking for efficient space management
-     * @note Adds null termination at new end position
-     */
-    constexpr void increase_size_and_idle_and_set_term(size_type size_to_increase) noexcept {
-        auto flag = external.idle.flag;
-        #pragma GCC diagnostic push
-        #pragma GCC diagnostic ignored "-Wconversion"
-        switch (flag) {
-            case 0:
-                SMALLSTRING_CHECK(size_to_increase <= internal_buffer_size() - internal.internal_size);
-                internal.internal_size += size_to_increase;
-                if constexpr (NullTerminated) {
-                    internal.data[internal.internal_size] = '\0';
-                }
-                break;
-            case 1:
-                SMALLSTRING_CHECK(size_to_increase <= idle_capacity());
-                external.cap_size.size += size_to_increase;
-                if constexpr (NullTerminated) {
-                    reinterpret_cast<Char*>(external.c_str_ptr)[external.cap_size.size] = '\0';
-                }
-                break;
-            case 2: {
-                SMALLSTRING_CHECK(size_to_increase <= idle_capacity());
-                external.idle.idle_or_ignore -= size_to_increase;
-                [[maybe_unused]] auto new_str_size = increase_size_to_buffer_header(size_to_increase);
-                if constexpr (NullTerminated) {
-                    reinterpret_cast<Char*>(external.c_str_ptr)[new_str_size] = '\0';
-                }
-                break;
-            }
-            case 3: {
-                SMALLSTRING_CHECK(size_to_increase <= idle_capacity());
-                [[maybe_unused]] auto new_str_size = increase_size_to_buffer_header(size_to_increase);
-                if constexpr (NullTerminated) {
-                    reinterpret_cast<Char*>(external.c_str_ptr)[new_str_size] = '\0';
-                }
-                break;
-            }
-        #pragma GCC diagnostic pop
-        }
-    }
-
-    /**
-     * @brief Decreases string size by specified amount with idle capacity update
-     * @param size_to_decrease Number of characters to remove from current size
-     * @note Validates decrease amount doesn't exceed current size
-     * @note Updates idle capacity tracking to reflect increased available space
-     * @note Adds null termination at new end position
-     */
-    constexpr void decrease_size_and_idle_and_set_term(size_type size_to_decrease) noexcept {
-        #pragma GCC diagnostic push
-        #pragma GCC diagnostic ignored "-Wconversion"
-        auto flag = external.idle.flag;
-        switch (flag) {
-            case 0:
-                SMALLSTRING_CHECK(size_to_decrease <= internal.internal_size);
-                internal.internal_size -= size_to_decrease;
-                if constexpr (NullTerminated) {
-                    internal.data[internal.internal_size] = '\0';
-                }
-                break;
-            case 1:
-                SMALLSTRING_CHECK(size_to_decrease <= external.cap_size.size);
-                external.cap_size.size -= size_to_decrease;
-                if constexpr (NullTerminated) {
-                    reinterpret_cast<Char*>(external.c_str_ptr)[external.cap_size.size] = '\0';
-                }
-                break;
-            case 2: {
-                SMALLSTRING_CHECK(size_to_decrease <= size_from_buffer_header());
-                external.idle.idle_or_ignore += size_to_decrease;
-                [[maybe_unused]] auto new_str_size = decrease_size_to_buffer_header(size_to_decrease);
-                if constexpr (NullTerminated) {
-                    reinterpret_cast<Char*>(external.c_str_ptr)[new_str_size] = '\0';
-                }
-                break;
-            }
-            case 3: {
-                SMALLSTRING_CHECK(size_to_decrease <= size_from_buffer_header());
-                [[maybe_unused]] auto new_str_size = decrease_size_to_buffer_header(size_to_decrease);
-                if constexpr (NullTerminated) {
-                    reinterpret_cast<Char*>(external.c_str_ptr)[new_str_size] = '\0';
-                }
-                break;
-            }
-        }
-        #pragma GCC diagnostic pop
-    }
-
-    [[nodiscard]] constexpr auto get_capacity_and_size() const noexcept -> capacity_and_size<size_type> {
-        auto flag = external.idle.flag;
-        switch (flag) {
-            case 0:
-                return {.capacity = internal_buffer_size(), .size = internal.internal_size};
-            case 1: {
-                if constexpr (NullTerminated) {
-                    return {.capacity = static_cast<uint32_t>((external.cap_size.cap + 1) * 8UL) - 1,
-                            .size = external.cap_size.size};
-                } else {
-                    return {.capacity = static_cast<uint32_t>((external.cap_size.cap + 1) * 8UL),
-                            .size = external.cap_size.size};
-                }
-            }
-            default: {
-                auto [cap, size] = get_capacity_and_size_from_buffer_header();
-                size_type real_cap;
-                if constexpr (NullTerminated) {
-                    real_cap = cap - 1U - static_cast<size_type>(sizeof(struct capacity_and_size<size_type>));
-                } else {
-                    real_cap = cap - static_cast<size_type>(sizeof(struct capacity_and_size<size_type>));
-                }
-                return {.capacity = real_cap, .size = size};
-            }
-        }
-    }
-
-    /**
-     * @brief Returns pointer to beginning of string data (branchless version)
-     * @return Mutable pointer to first character of string
-     * @note For internal storage: points to embedded data array
-     * @note For external storage: points to heap-allocated buffer
-     * @note Always points to actual character data, not buffer header
-     * @note Uses branchless selection for better performance with unpredictable access patterns
-     */
-    [[nodiscard, gnu::always_inline]] inline auto begin_ptr() noexcept -> Char* {
-        auto flag = internal.flag;
-        // Branchless select: flag == 0 means internal, otherwise external
-        uintptr_t int_addr = reinterpret_cast<uintptr_t>(internal.data);
-        uintptr_t ext_addr = reinterpret_cast<uintptr_t>(reinterpret_cast<Char*>(external.c_str_ptr));
-        uintptr_t mask = -uintptr_t(flag == 0);  // All 1s if internal, all 0s if external
-        return reinterpret_cast<Char*>((int_addr & mask) | (ext_addr & ~mask));
-    }
-
-    [[nodiscard, gnu::always_inline]] inline auto get_string_view() const noexcept -> std::string_view {
-        auto flag = external.idle.flag;
-        switch (flag) {
-            case 0:
-                return std::string_view{internal.data, internal.internal_size};
-            case 1:
-                return std::string_view{reinterpret_cast<Char*>(external.c_str_ptr), external.cap_size.size};
-            default:
-                return std::string_view{reinterpret_cast<Char*>(external.c_str_ptr), size_from_buffer_header()};
-        }
-    }
-
-    /**
-     * @brief Returns both begin and end pointers in a single operation
-     * @return Pair of (begin_ptr, end_ptr) for efficient iteration setup
-     * @note Single switch statement to get both pointers, reducing branch overhead
-     * @note Prefer this over separate begin_ptr()/end_ptr() calls when both are needed
-     */
-    [[nodiscard, gnu::always_inline]] constexpr auto begin_end_ptr() noexcept -> std::pair<Char*, Char*> {
-        auto flag = internal.flag;
-        switch (flag) {
-            case 0:
-                return {internal.data, &internal.data[internal.internal_size]};
-            case 1: {
-                auto ptr = reinterpret_cast<Char*>(external.c_str_ptr);
-                return {ptr, ptr + external.cap_size.size};
-            }
-            default: {
-                auto ptr = reinterpret_cast<Char*>(external.c_str_ptr);
-                return {ptr, ptr + size_from_buffer_header()};
-            }
-        }
-    }
-
-    /**
-     * @brief Returns pointer to one-past-end of string data
-     * @return Mutable pointer to position after last character
-     * @note Efficient one-pass calculation avoiding separate size() calls
-     * @note Points to null terminator position for null-terminated strings
-     * @note Used for iterator end() and range-based operations
-     */
-    [[nodiscard, gnu::always_inline]] constexpr auto end_ptr() noexcept -> Char* {
-        auto flag = internal.flag;
-        switch (flag) {
-            case 0:
-                return &internal.data[internal.internal_size];
-            case 1:
-                return reinterpret_cast<Char*>(external.c_str_ptr) + external.cap_size.size;
-            default:
-                return reinterpret_cast<Char*>(external.c_str_ptr) + size_from_buffer_header();
-        }
-    }
-
-    /**
-     * @brief Efficiently swaps two malloc_core instances
-     * @param other The core to swap with
-     * @note Uses simple 64-bit value swap for maximum performance
-     * @note Swaps all storage state atomically
-     */
-    auto swap(malloc_core& other) noexcept -> void {
-        auto temp_body = other.body;
-        other.body = body;
-        body = temp_body;
-    }
-
-    // Constructors and lifecycle management
-
-    /**
-     * @brief Default constructor creating empty string state
-     * @param unused Allocator parameter (ignored for malloc_core)
-     * @note Initializes to empty string with internal storage
-     */
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
-    constexpr malloc_core([[maybe_unused]] const std::allocator<Char>& unused = std::allocator<Char>{}) noexcept
-        : body{0} {}
-
-    /// Copy constructor - copies entire storage state
-    constexpr malloc_core(const malloc_core& other) noexcept : body(other.body) {}
-
-    /// Allocator-extended copy constructor (allocator ignored)
-    constexpr malloc_core(const malloc_core& other, [[maybe_unused]] const std::allocator<Char>& unused) noexcept
-        : body(other.body) {}
-
-    /// Move constructor - transfers ownership and resets source to empty
-    constexpr malloc_core(malloc_core&& gone) noexcept : body{std::exchange(gone.body, 0)} {}
-    ~malloc_core() = default;
-    /// Copy assignment deleted - cores should not be reassigned after construction
-    auto operator=(const malloc_core& other) -> malloc_core& = delete;
-    /// Move assignment deleted - cores should not be reassigned after construction
-    auto operator=(malloc_core&& other) noexcept -> malloc_core& = delete;
-};  // struct malloc_core
-
-static_assert(sizeof(malloc_core<char, true>) == 8, "malloc_core should be same as a pointer");
-
-/**
- * @brief PMR-enabled core extending malloc_core with polymorphic allocation
- * @tparam Char Character type (char, wchar_t, etc.)
- * @tparam NullTerminated Whether strings are null-terminated
- * @note Inherits all storage logic from malloc_core but uses PMR allocator
- * @note Allows custom memory resource management for specialized use cases
- */
-template <typename Char, bool NullTerminated>
-struct pmr_core : public malloc_core<Char, NullTerminated>
-{
-    /// PMR allocator for custom memory resource management
-    std::pmr::polymorphic_allocator<Char> pmr_allocator = {};
-
-    using use_std_allocator = std::false_type;  ///< Type trait: uses PMR instead of std::allocator
-    /**
-     * @brief Swaps two pmr_core instances with allocator validation
-     * @param other The core to swap with
-     * @note Requires both cores to use the same memory resource
-     * @note Validates allocator compatibility before swapping
-     * @throws Assertion failure if allocators are incompatible
-     */
-    auto swap(pmr_core& other) noexcept -> void {
-        Assert(pmr_allocator.resource() == other.pmr_allocator.resource(), "the swap's 2 allocator is not the same");
-        malloc_core<Char, NullTerminated>::swap(other);
-        // the buffer and the allocator_ptr belongs to same Arena or Object, so the swap both is OK
-    }
-    // PMR constructors and lifecycle management
-
-    /**
-     * @brief Constructor with explicit PMR allocator
-     * @param allocator The polymorphic allocator to use
-     * @note Required for PMR usage - no default constructor
-     */
-    constexpr pmr_core(const std::pmr::polymorphic_allocator<Char>& allocator) noexcept
-        : malloc_core<Char, NullTerminated>(), pmr_allocator(allocator) {}
-
-    /// Default constructor deleted - PMR requires explicit allocator
-    constexpr pmr_core() noexcept = delete;
-
-    /// Copy constructor - copies state and allocator
-    constexpr pmr_core(const pmr_core& other) noexcept
-        : malloc_core<Char, NullTerminated>(other), pmr_allocator(other.pmr_allocator) {}
-
-    /// Allocator-extended copy constructor - copies state with new allocator
-    constexpr pmr_core(const pmr_core& other, const std::pmr::polymorphic_allocator<Char>& allocator) noexcept
-        : malloc_core<Char, NullTerminated>(other), pmr_allocator(allocator) {}
-
-    /// Move constructor - transfers state and allocator
-    constexpr pmr_core(pmr_core&& gone) noexcept
-        : malloc_core<Char, NullTerminated>(std::move(gone)), pmr_allocator(gone.pmr_allocator) {}
-
-    ~pmr_core() = default;
-    /// Copy assignment deleted - PMR cores should not be reassigned after construction
-    auto operator=(const pmr_core& other) -> pmr_core& = delete;
-    /// Move assignment deleted - PMR cores should not be reassigned after construction
-    auto operator=(pmr_core&& other) noexcept -> pmr_core& = delete;
-
-};  // struct malloc_core_and_pmr_allocator
-
-/**
- * @brief Buffer management class handling memory allocation for small string optimization
- * @tparam Char Character type (char, wchar_t, etc.)
- * @tparam Core Core storage type (malloc_core or pmr_core)
- * @tparam Traits Character traits (std::char_traits)
- * @tparam Allocator Allocator type for memory management
- * @tparam NullTerminated Whether strings maintain null termination
- * @tparam Growth Growth factor for buffer reallocation (default 1.5)
- * @note Manages all memory operations and storage strategy transitions
- * @note Provides interface between string operations and core storage
- */
-template <typename Char, template <typename, bool> typename Core, class Traits, class Allocator, bool NullTerminated,
-          float Growth = 1.5F>
-class small_string_buffer
-{
-   protected:
-    /// Standard STL container type definitions for compatibility
-    using value_type = typename Traits::char_type;  ///< Character type from traits
-    using traits_type = Traits;                     ///< Character traits for operations
-    using allocator_type = Allocator;               ///< Memory allocator type
-    using size_type = std::uint32_t;                ///< Size/index type (32-bit for efficiency)
-    using difference_type = typename std::allocator_traits<Allocator>::difference_type;  ///< Iterator difference type
-
-    /// Reference types for element access
-    using reference = typename std::allocator_traits<Allocator>::value_type&;              ///< Mutable reference
-    using const_reference = const typename std::allocator_traits<Allocator>::value_type&;  ///< Immutable reference
-    using pointer = typename std::allocator_traits<Allocator>::pointer;                    ///< Mutable pointer
-    using const_pointer = const typename std::allocator_traits<Allocator>::const_pointer;  ///< Immutable pointer
-
-    /// Iterator types for STL compatibility
-    using iterator = Char*;                                                ///< Mutable iterator (raw pointer)
-    using const_iterator = const Char*;                                    ///< Immutable iterator (raw pointer)
-    using reverse_iterator = std::reverse_iterator<iterator>;              ///< Reverse mutable iterator
-    using const_reverse_iterator = std::reverse_iterator<const_iterator>;  ///< Reverse immutable iterator
-
-    /// Standard "not found" position marker (maximum size_type value)
-    constexpr static size_t npos = std::numeric_limits<size_type>::max();
-
-    using core_type = Core<Char, NullTerminated>;  ///< Storage core (malloc_core or pmr_core)
-
-    /**
-     * @brief Enum indicating whether null termination is required
-     * @note Used to optimize operations when null termination isn't needed
-     */
-    enum class Need0 : bool
-    {
-        Yes = true,  ///< Null termination required
-        No = false   ///< Null termination not needed
-    };
-
-   private:
-    core_type _core;  ///< The actual storage core containing all string data and metadata
-
-    /**
-     * @brief Validates that the allocator is properly initialized
-     * @return true if allocator is valid, false otherwise
-     * @note For standard allocators always returns true, for PMR checks initialization
-     */
-    [[nodiscard]] auto check_the_allocator() const -> bool {
-        if constexpr (core_type::use_std_allocator::value) {
-            return true;
-        } else {
-            return _core.pmr_allocator != std::pmr::polymorphic_allocator<Char>{};
-        }
-    }
-
-    /**
-     * @brief Calculates remaining capacity in median/long buffers after accounting for headers
-     * @param buffer_size Total allocated buffer size
-     * @param old_size Current string size
-     * @return Available idle capacity for growth
-     * @note Accounts for buffer headers and null termination if enabled
-     */
-    [[nodiscard, gnu::always_inline]] constexpr static inline auto calculate_median_long_real_idle_capacity(
-      size_type buffer_size, size_type old_size) noexcept -> size_type {
-        if constexpr (NullTerminated) {
-            Assert(buffer_size >= sizeof(struct capacity_and_size<size_type>) + 1 + old_size,
-                   "the buffer_size should be no less than the size of the buffer header and the old size");
-            return buffer_size - static_cast<size_type>(sizeof(struct capacity_and_size<size_type>)) - 1 - old_size;
-        } else {
-            Assert(buffer_size >= sizeof(struct capacity_and_size<size_type>) + old_size,
-                   "the buffer_size should be no less than the size of the buffer header and the old size");
-            return buffer_size - static_cast<size_type>(sizeof(struct capacity_and_size<size_type>)) - old_size;
-        }
-    }
-
-    /**
-     * @brief Allocates a new external buffer and sets up header metadata
-     * @param type_and_size Buffer configuration (type and size)
-     * @param old_str_size Size of existing string data to preserve
-     * @param allocator_ptr Optional PMR allocator pointer
-     * @return Configured external core structure with allocated buffer
-     * @note Handles Short, Median, and Long buffer types with appropriate headers
-     */
-    inline static auto allocate_new_external_buffer(
-      struct buffer_type_and_size<size_type> type_and_size, size_type old_str_size,
-      std::pmr::polymorphic_allocator<Char>* allocator_ptr = nullptr) noexcept -> typename core_type::external_core {
-        // make sure the old_str_size <= new_buffer_size
-        auto type = type_and_size.core_type;
-        auto new_buffer_size = type_and_size.buffer_size;
-        #pragma GCC diagnostic push
-        #pragma GCC diagnostic ignored "-Wconversion"
-
-
-        switch (type) {
-            case CoreType::Internal: {
-                Assert(false, "the internal buffer should not be allocated");
-                __builtin_unreachable();
-            }
-            case CoreType::Short: {
-                Assert(type_and_size.buffer_size % 8 == 0, "the buffer_size should be aligned to 8");
-                void* buf = nullptr;
-                if constexpr (core_type::use_std_allocator::value) {
-                    buf = safe::checked_alloc(std::malloc(new_buffer_size));
-                } else {
-                    buf = allocator_ptr->allocate(new_buffer_size);
-                }
-                return {.c_str_ptr = reinterpret_cast<int64_t>(buf),
-                        .cap_size = {.cap = static_cast<uint8_t>(type_and_size.buffer_size / 8 - 1),
-                                     .size = static_cast<uint16_t>(old_str_size),
-                                     .flag = kIsShort}};
-            }
-            case CoreType::Median: {
-                void* buf = nullptr;
-                if constexpr (core_type::use_std_allocator::value) {
-                    buf = safe::checked_alloc(std::malloc(new_buffer_size));
-                } else {
-                    buf = allocator_ptr->allocate(new_buffer_size);
-                }
-                auto* head = reinterpret_cast<capacity_and_size<size_type>*>(buf);
-                head->capacity = new_buffer_size;
-                head->size = old_str_size;
-                return {.c_str_ptr = reinterpret_cast<int64_t>(head + 1),
-                        .idle = {.idle_or_ignore = static_cast<uint16_t>(
-                                   calculate_median_long_real_idle_capacity(new_buffer_size, old_str_size)),
-                                 .flag = kIsMedian}};
-            }
-            case CoreType::Long: {
-                void* buf = nullptr;
-                if constexpr (core_type::use_std_allocator::value) {
-                    buf = safe::checked_alloc(std::malloc(new_buffer_size));
-                } else {
-                    buf = allocator_ptr->allocate(new_buffer_size);
-                }
-                auto* head = reinterpret_cast<capacity_and_size<size_type>*>(buf);
-                head->capacity = new_buffer_size;
-                head->size = old_str_size;
-                return {.c_str_ptr = reinterpret_cast<int64_t>(head + 1),
-                        .idle = {.idle_or_ignore = 0, .flag = kIsLong}};
-                #pragma GCC diagnostic pop
-            }
-            default:
-                __builtin_unreachable();
-        }
-    }
-
-   protected:
-    /**
-     * @brief Maximum string size whose 8-byte aligned long buffer size still fits in size_type
-     * @return Maximum representable string size for CoreType::Long
-     */
-    [[nodiscard, gnu::always_inline]] consteval static inline auto max_aligned_long_buffer_size() noexcept -> size_t {
-        constexpr size_t kMaxAlignedBuffer = static_cast<size_t>(std::numeric_limits<size_type>::max() & ~size_type{7});
-        constexpr size_t kMaxAlignedByHeader =
-          kMaxAlignedBuffer - static_cast<size_t>(core_type::median_long_buffer_header_size());
-        constexpr size_t kMaxLongSize = static_cast<size_t>(core_type::max_long_buffer_size());
-        return kMaxAlignedByHeader < kMaxLongSize ? kMaxAlignedByHeader : kMaxLongSize;
-    }
-
-    /**
-     * @brief Determines optimal buffer size and type for a given string size
-     * @param size Required string capacity
-     * @return Buffer configuration with type (Internal/Short/Median/Long) and aligned size
-     * @note Uses size thresholds to select most efficient storage strategy
-     */
-    [[nodiscard, gnu::always_inline]] constexpr static inline auto calculate_new_buffer_size(size_t size) noexcept
-      -> buffer_type_and_size<size_type> {
-        if (size <= core_type::internal_buffer_size()) [[unlikely]] {
-            return {.buffer_size = core_type::internal_buffer_size(), .core_type = CoreType::Internal};
-        }
-        if (size <= core_type::max_short_buffer_size()) [[likely]] {
-            if constexpr (NullTerminated) {
-                return {.buffer_size = static_cast<size_type>(AlignUpTo<8>(size + 1)), .core_type = CoreType::Short};
-            } else {
-                return {.buffer_size = static_cast<size_type>(AlignUpTo<8>(size)), .core_type = CoreType::Short};
-            }
-        }
-        if (size <= core_type::max_median_buffer_size()) [[likely]] {  // faster than 3-way compare
-            return {
-              .buffer_size = static_cast<size_type>(AlignUpTo<8>(size + core_type::median_long_buffer_header_size())),
-              .core_type = CoreType::Median};
-        }
-        [[maybe_unused]] constexpr size_t kMaxAlignedLongSize = max_aligned_long_buffer_size();
-        SMALLSTRING_CHECK(size <= kMaxAlignedLongSize);
-        const uint64_t aligned = AlignUpTo<8>(size + core_type::median_long_buffer_header_size());
-        SMALLSTRING_CHECK(aligned <= std::numeric_limits<size_type>::max());
-        return {.buffer_size = static_cast<size_type>(aligned), .core_type = CoreType::Long};
-    }
-
-    /**
-     * @brief Calculates buffer size with growth factor applied
-     * @param size Base string size
-     * @param growth Growth multiplier (e.g., 1.5 for 50% growth)
-     * @return Buffer configuration for grown capacity
-     * @note Used when reallocating for capacity expansion
-     */
-    [[nodiscard, gnu::always_inline]] constexpr static inline auto calculate_new_buffer_size(size_t size,
-                                                                                             float growth) noexcept
-      -> buffer_type_and_size<size_type> {
-        constexpr size_t kMaxAlignedLongSize = max_aligned_long_buffer_size();
-        SMALLSTRING_CHECK(size <= kMaxAlignedLongSize);
-        const double grown_d = static_cast<double>(size) * static_cast<double>(growth);
-        const size_t grown =
-          (grown_d >= static_cast<double>(kMaxAlignedLongSize)) ? kMaxAlignedLongSize : static_cast<size_t>(grown_d);
-        return calculate_new_buffer_size(grown < size ? size : grown);
-    }
-
-    /**
-     * @brief Returns the current storage type of the string buffer
-     * @return Core type (Internal/Short/Median/Long) as uint8_t
-     * @note Used for debugging and optimization decisions
-     */
-    [[nodiscard]] auto get_core_type() const -> uint8_t { return _core.get_core_type(); }
-
-    /**
-     * @brief Fast initial allocation with predetermined buffer configuration
-     * @param cap_and_type Pre-calculated buffer type and capacity
-     * @param size String size to initialize
-     * @note Optimized path - caller must ensure cap_and_type is valid for size
-     * @note Handles Internal, Short, Median, and Long buffer allocation strategies
-     */
-    constexpr void initial_allocate(buffer_type_and_size<size_type> cap_and_type, size_type size) noexcept {
-        auto type = cap_and_type.core_type;
-        auto new_buffer_size = cap_and_type.buffer_size;
-        #pragma GCC diagnostic push
-        #pragma GCC diagnostic ignored "-Wconversion"
-        switch (type) {
-            case CoreType::Internal:
-                _core.internal.flag = kIsInternal;
-                _core.internal.internal_size = static_cast<uint8_t>(size);
-                if constexpr (NullTerminated) {
-                    _core.internal.data[size] = '\0';
-                }
-                break;
-            case CoreType::Short: {
-                Assert(new_buffer_size % 8 == 0, "the buffer_size should be aligned to 8");
-                void* buf = nullptr;
-                if constexpr (core_type::use_std_allocator::value) {
-                    buf = safe::checked_alloc(std::malloc(new_buffer_size));
-                } else {
-                    buf = _core.pmr_allocator.allocate(new_buffer_size);
-                }
-                if constexpr (NullTerminated) {
-                    reinterpret_cast<Char*>(buf)[size] = '\0';
-                }
-                _core.external = {.c_str_ptr = reinterpret_cast<int64_t>(buf),
-                                  .cap_size = {.cap = static_cast<uint8_t>(new_buffer_size / 8 - 1),
-                                               .size = static_cast<uint16_t>(size),
-                                               .flag = kIsShort}};
-                break;
-            }
-            case CoreType::Median: {
-                void* buf = nullptr;
-                if constexpr (core_type::use_std_allocator::value) {
-                    buf = safe::checked_alloc(std::malloc(new_buffer_size));
-                } else {
-                    buf = _core.pmr_allocator.allocate(new_buffer_size);
-                }
-                auto* head = reinterpret_cast<capacity_and_size<size_type>*>(buf);
-                head->capacity = new_buffer_size;
-                head->size = size;
-                if constexpr (NullTerminated) {
-                    reinterpret_cast<Char*>(buf)[size + sizeof(struct capacity_and_size<size_type>)] = '\0';
-                }
-                _core.external = {.c_str_ptr = reinterpret_cast<int64_t>(head + 1),
-                                  .idle = {.idle_or_ignore = static_cast<uint16_t>(
-                                             calculate_median_long_real_idle_capacity(new_buffer_size, size)),
-                                           .flag = kIsMedian}};
-                break;
-            }
-            case CoreType::Long: {
-                void* buf = nullptr;
-                if constexpr (core_type::use_std_allocator::value) {
-                    buf = safe::checked_alloc(std::malloc(new_buffer_size));
-                } else {
-                    buf = _core.pmr_allocator.allocate(new_buffer_size);
-                }
-                auto* head = reinterpret_cast<capacity_and_size<size_type>*>(buf);
-                head->capacity = new_buffer_size;
-                head->size = size;
-                if constexpr (NullTerminated) {
-                    reinterpret_cast<Char*>(buf)[size + sizeof(struct capacity_and_size<size_type>)] = '\0';
-                }
-                _core.external = {.c_str_ptr = reinterpret_cast<int64_t>(head + 1),
-                                  .idle = {.idle_or_ignore = 0, .flag = kIsLong}};
-                break;
-                #pragma GCC diagnostic pop
-            }
-        }
-        return;
-    }
-
-    /**
-     * @brief Convenient initial allocation that calculates optimal buffer configuration
-     * @param new_string_size Size of string to allocate space for
-     * @note Automatically determines best buffer type and size for given capacity
-     */
-    [[gnu::always_inline]] constexpr inline void initial_allocate(size_t new_string_size) noexcept {
-        // Assert(new_string_size <= std::numeric_limits<size_type>::max(),
-        Assert(new_string_size < core_type::max_long_buffer_size(),
-               "the new_string_size should be less than the max value of size_type");
-        auto cap_and_type = calculate_new_buffer_size(new_string_size);
-        initial_allocate(cap_and_type, static_cast<size_type>(new_string_size));
-    }
-
-    /**
-     * @brief Expands buffer capacity when current capacity is insufficient
-     * @tparam Term Whether to add null termination
-     * @param new_append_size Additional capacity needed
-     * @note Reallocates to external buffer if needed, preserving existing data
-     * @note Uses growth factor to reduce future reallocations
-     */
-    template <Need0 Term = Need0::Yes>
-    void allocate_more(size_type new_append_size) noexcept {
-        size_type old_delta = _core.idle_capacity();
-
-        // if no need, do nothing, just update the size or delta
-        if (old_delta >= new_append_size) [[likely]] {
-            // just return and do nothing
-            return;
-        }
-        auto old_size = size();
-        // if need allocate a new buffer, always a external_buffer
-        // do the allocation
-        typename core_type::external_core new_external;
-        if constexpr (core_type::use_std_allocator::value) {
-            new_external =
-              allocate_new_external_buffer(calculate_new_buffer_size(old_size + new_append_size, Growth), old_size);
-
-        } else {
-            new_external = allocate_new_external_buffer(calculate_new_buffer_size(old_size + new_append_size, Growth),
-                                                        old_size, &_core.pmr_allocator);
-        }
-
-        // copy the old data to the new buffer
-        std::memcpy(reinterpret_cast<Char*>(new_external.c_str_ptr), get_buffer(), old_size);
-        // set the '\0' at the end of the buffer if needed;
-        if constexpr (NullTerminated and Term == Need0::Yes) {
-            reinterpret_cast<Char*>(new_external.c_str_ptr)[old_size] = '\0';
-        }
-        // deallocate the old buffer
-        if (_core.is_external()) [[likely]] {
-            if constexpr (core_type::use_std_allocator::value) {
-                std::free(_core.external.get_buffer_ptr());
-            } else {
-                // the size is not used, so just set it to 0
-                _core.pmr_allocator.deallocate(_core.external.get_buffer_ptr(), 0);
-            }
-        }
-        // replace the old external with the new one
-        _core.external = new_external;
-    }
-
-   public:
-    /**
-     * @brief Reserves buffer capacity, optionally preserving existing data
-     * @tparam Term Whether to maintain null termination
-     * @tparam NeedCopy Whether to copy existing data to new buffer
-     * @param new_cap Minimum capacity to reserve
-     * @note If NeedCopy=false, existing data may be lost during reallocation
-     */
-    template <Need0 Term, bool NeedCopy>
-    constexpr auto buffer_reserve(size_type new_cap) -> void {
-#ifndef NDEBUG
-        auto origin_core_type = _core.get_core_type();
-#endif
-        // check the new_cap is larger than the internal capacity, and larger than current cap
-        auto [old_cap, old_size] = get_capacity_and_size();
-        if (new_cap > old_cap) [[likely]] {
-            // no growth was needed
-            typename core_type::external_core new_external;
-
-            auto new_buffer_type_and_size = calculate_new_buffer_size(new_cap);
-            // allocate a new buffer
-            if constexpr (core_type::use_std_allocator::value) {
-                new_external = allocate_new_external_buffer(new_buffer_type_and_size, old_size);
-            } else {
-                new_external = allocate_new_external_buffer(new_buffer_type_and_size, old_size, &_core.pmr_allocator);
-            }
-            if constexpr (NeedCopy) {
-                // copy the old data to the new buffer
-                std::memcpy(reinterpret_cast<Char*>(new_external.c_str_ptr), get_buffer(), old_size);
-            }
-            if constexpr (NullTerminated and Term == Need0::Yes and NeedCopy) {
-                reinterpret_cast<Char*>(new_external.c_str_ptr)[old_size] = '\0';
-            }
-            // deallocate the old buffer
-            if (_core.is_external()) [[likely]] {
-                if constexpr (core_type::use_std_allocator::value) {
-                    std::free(_core.external.get_buffer_ptr());
-                } else {
-                    _core.pmr_allocator.deallocate(_core.external.get_buffer_ptr(), 0);
-                }
-            }
-            // replace the old external with the new one
-            _core.external = new_external;
-        }
-#ifndef NDEBUG
-        auto new_core_type = _core.get_core_type();
-        Assert(origin_core_type <= new_core_type, "the core type should stay or grow");
-#endif
-    }
-
-    [[nodiscard, gnu::always_inline]] auto idle_capacity() const noexcept -> size_type { return _core.idle_capacity(); }
-
-    [[nodiscard]] auto get_capacity_and_size() const noexcept -> capacity_and_size<size_type> {
-        return _core.get_capacity_and_size();
-    }
-
-    // increase the size, and won't change the capacity, so the internal/exteral'type or ptr will not change
-    // you should always call the allocate_new_external_buffer first, then call this function
-    [[gnu::always_inline]] inline void increase_size(size_type delta) noexcept {
-#ifndef NDEBUG
-        auto origin_core_type = _core.get_core_type();
-#endif
-        _core.increase_size_and_idle_and_set_term(delta);
-#ifndef NDEBUG
-        auto new_core_type = _core.get_core_type();
-        Assert(origin_core_type == new_core_type, "the core type should not change");
-#endif
-    }
-
-    [[gnu::always_inline]] inline void set_size(size_type new_size) noexcept {
-#ifndef NDEBUG
-        auto origin_core_type = _core.get_core_type();
-#endif
-        _core.set_size_and_idle_and_set_term(new_size);
-#ifndef NDEBUG
-        auto new_core_type = _core.get_core_type();
-        Assert(origin_core_type == new_core_type, "the core type should not change");
-#endif
-    }
-
-    [[gnu::always_inline]] inline void decrease_size(size_type delta) noexcept {
-#ifndef NDEBUG
-        auto origin_core_type = _core.get_core_type();
-#endif
-        _core.decrease_size_and_idle_and_set_term(delta);
-#ifndef NDEBUG
-        auto new_core_type = _core.get_core_type();
-        Assert(origin_core_type == new_core_type, "the core type should not change");
-#endif
-    }
-
-   public:
-    constexpr small_string_buffer([[maybe_unused]] const Allocator& allocator) noexcept : _core{allocator} {
-#ifdef SMALL_STD_PMR_CHECK
-        if constexpr (not core_type::use_std_allocator::value) {
-            Assert(check_the_allocator(), "the pmr default allocator is not allowed to be used in small_string");
-        }
-#endif
-    }
-
-    constexpr small_string_buffer(const small_string_buffer& other) = delete;
-    constexpr small_string_buffer(const small_string_buffer& other,
-                                  [[maybe_unused]] const Allocator& allocator) = delete;
-
-    constexpr small_string_buffer(small_string_buffer&& other) noexcept = delete;
-
-    // move constructor
-    constexpr small_string_buffer(small_string_buffer&& other, [[maybe_unused]] const Allocator& /*unused*/) noexcept
-        : _core(std::move(other._core)) {
-#ifdef SMALL_STD_PMR_CHECK
-        Assert(
-          check_the_allocator(),
-          "the pmr default allocator is not allowed to be used in small_string");  // very important, check the
-                                                                                   // allocator incorrect injected into.
-#endif
-    }
-
-    ~small_string_buffer() noexcept {
-        if constexpr (core_type::use_std_allocator::value) {
-            if (_core.is_external()) [[likely]] {
-                std::free(reinterpret_cast<void*>(_core.external.get_buffer_ptr()));
-            }
-        } else {
-            if (_core.is_external()) [[likely]] {
-                // the size is not used, so just set it to 0
-                _core.pmr_allocator.deallocate(_core.external.get_buffer_ptr(), 0);
-            }
-        }
-    }
-
-    /**
-     * @brief Swaps buffer contents with another buffer
-     * @param other Buffer to swap with
-     * @note Delegates to core swap for efficient exchange
-     * @note Maintains all invariants during swap operation
-     */
-    constexpr auto swap(small_string_buffer& other) noexcept -> void { _core.swap(other._core); }
-
-    constexpr auto operator=(const small_string_buffer& other) noexcept = delete;
-    constexpr auto operator=(small_string_buffer&& other) noexcept = delete;
-
-    // Fast path for inline assignment without decoding capacity, data and size
-    // separately. memmove preserves self-overlapping assignment.
-    bool assign_inline(const Char* source, size_type count) noexcept {
-        if (count > core_type::internal_buffer_size() || _core.get_core_type() != 0)
-            return false;
-        if (count != 0) std::memmove(_core.internal.data, source, count);
-        #pragma GCC diagnostic push
-        #pragma GCC diagnostic ignored "-Wconversion"
-        _core.internal.internal_size = static_cast<uint8_t>(count & 0x3FU);
-        #pragma GCC diagnostic pop
-        if constexpr (NullTerminated) _core.internal.data[count] = '\0';
-        return true;
-    }
-
-    [[nodiscard]] constexpr auto get_buffer() noexcept -> Char* { return _core.begin_ptr(); }
-
-    [[nodiscard]] constexpr auto get_buffer() const noexcept -> const Char* {
-        return const_cast<small_string_buffer*>(this)->_core.begin_ptr();
-    }
-
-    // will be fast than call get_buffer() + size(), it will waste many times for if checking
-    [[nodiscard]] constexpr auto end() noexcept -> Char* { return _core.end_ptr(); }
-
-    [[nodiscard]] constexpr auto size() const noexcept -> size_type { return _core.size(); }
-
-    [[nodiscard]] constexpr auto capacity() const noexcept -> size_type { return _core.capacity(); }
-
-    /**
-     * @brief Returns the allocator used by the buffer
-     * @return Copy of the allocator instance
-     * @note For std::allocator: returns default-constructed instance
-     * @note For PMR: returns the polymorphic allocator from core
-     */
-    [[nodiscard]] constexpr auto get_allocator() const -> Allocator {
-        if constexpr (core_type::use_std_allocator::value) {
-            return Allocator();
-        } else {
-            return _core.pmr_allocator;
-        }
-    }
-
-    /**
-     * @brief Assigns a character to fill the string with a compile-time specified size
-     * @tparam Size The number of characters to assign (must be > 0 and <= internal buffer size)
-     * @param ch Character to fill the string with
-     * @note Uses memset for efficient bulk character assignment
-     * @note Size is validated at compile-time via static_assert
-     */
-    template <size_type Size>
-    constexpr void static_assign(Char ch) {
-        static_assert(Size > 0 and Size <= core_type::internal_buffer_size(), "the size should be greater than 0");
-        // TODO(leo): combine the memset and set_size in same switch case
-        memset(get_buffer(), ch, Size);
-        set_size(Size);
-    }
-
-    [[nodiscard, gnu::always_inline]] constexpr inline auto get_string_view() const noexcept -> std::string_view {
-        return _core.get_string_view();
-    }
-
-};  // class small_string_buffer
-
-// if NullTerminated is true, the string will be null terminated, and the size will be the length of the string
-// if NullTerminated is false, the string will not be null terminated, and the size will still be the length of the
-/**
- * @brief High-performance string class with small string optimization
- * @tparam Char Character type (char, wchar_t, etc.)
- * @tparam Buffer Buffer management policy (default: small_string_buffer)
- * @tparam Core Storage core type (default: malloc_core, alternative: pmr_core)
- * @tparam Traits Character traits for string operations (default: std::char_traits<Char>)
- * @tparam Allocator Memory allocator type (default: std::allocator<Char>)
- * @tparam NullTerminated Whether strings maintain null termination (default: true)
- * @tparam Growth Growth factor for buffer reallocation (default: 1.5)
- *
- * @note Uses small string optimization with 4 storage strategies:
- *       - Internal: up to 6-7 chars embedded directly in object
- *       - Short: up to 255 chars with compact metadata
- *       - Median: up to 16383 chars with idle capacity tracking
- *       - Long: unlimited size with full external allocation
- * @note Maintains 16-byte object size regardless of string length
- * @note Thread-safe for read operations, requires external synchronization for writes
- */
 template <typename Char,
           template <typename, template <typename, bool> class, class, class, bool, float> class Buffer =
             small_string_buffer,
@@ -1629,8 +160,8 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @note Creates string like "aaaaa" if ch='a' and count=5
      */
     constexpr basic_small_string(size_t count, Char ch, [[maybe_unused]] const Allocator& allocator = Allocator())
-        : basic_small_string(initialized_later{}, count, allocator) {
-        memset(data(), ch, count);
+        : buffer_type(allocator) {
+        buffer_type::init_fill(count, ch);
     }
 
     /**
@@ -1638,9 +169,8 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @param other String to copy from
      * @note Allocates new memory and copies all data
      */
-    constexpr basic_small_string(const basic_small_string& other)
-        : basic_small_string(initialized_later{}, other.size(), other.get_allocator()) {
-        std::memcpy(data(), other.data(), other.size());
+    constexpr basic_small_string(const basic_small_string& other) : buffer_type(other.get_allocator()) {
+        buffer_type::init_copy_from(other);
     }
 
     /**
@@ -1649,9 +179,8 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @param allocator Different allocator to use for the copy
      * @note Creates copy using specified allocator instead of other's allocator
      */
-    constexpr basic_small_string(const basic_small_string& other, const Allocator& allocator)
-        : basic_small_string(initialized_later{}, other.size(), allocator) {
-        std::memcpy(data(), other.data(), other.size());
+    constexpr basic_small_string(const basic_small_string& other, const Allocator& allocator) : buffer_type(allocator) {
+        buffer_type::init_copy_from(other);
     }
 
     /**
@@ -1718,8 +247,8 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @note Does not require null termination, copies exactly count characters
      */
     constexpr basic_small_string(const Char* s, size_t count, [[maybe_unused]] const Allocator& allocator = Allocator())
-        : basic_small_string(initialized_later{}, count, allocator) {
-        std::memcpy(data(), s, count);
+        : buffer_type(allocator) {
+        buffer_type::init_from_bytes(s, count);
     }
 
     /**
@@ -1750,7 +279,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
               }
           }(), allocator) {
         if constexpr (std::forward_iterator<InputIt>) {
-            std::copy(first, last, begin());
+            detail::copy_range(first, last, begin());
         } else {
             // Input iterator copies can share state; never pre-consume the range.
             for (; first != last; ++first) push_back(*first);
@@ -1766,7 +295,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     constexpr basic_small_string(std::initializer_list<Char> ilist,
                                  [[maybe_unused]] const Allocator& allocator = Allocator())
         : basic_small_string(initialized_later{}, ilist.size(), allocator) {
-        std::copy(ilist.begin(), ilist.end(), begin());
+        detail::copy_range(ilist.begin(), ilist.end(), begin());
     }
 
     /**
@@ -1777,11 +306,11 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @note Accepts std::string_view and similar types
      */
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> and
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> and
                  not std::is_convertible_v<const StringViewLike&, const Char*>)
     constexpr basic_small_string(const StringViewLike& s, [[maybe_unused]] const Allocator& allocator = Allocator())
         : basic_small_string(initialized_later{}, s.size(), allocator) {
-        std::copy(s.begin(), s.end(), begin());
+        detail::copy_range(s.begin(), s.end(), begin());
     }
 
     /**
@@ -1795,11 +324,11 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      */
     template <class StringViewLike>
         requires(std::is_convertible_v<const StringViewLike&, const Char*> and
-                 not std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>>)
+                 not std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>>)
     constexpr basic_small_string(const StringViewLike& s, size_type pos, size_type n,
                                  [[maybe_unused]] const Allocator& allocator = Allocator())
         : basic_small_string(initialized_later{}, n, allocator) {
-        std::copy(s.begin() + pos, s.begin() + pos + n, begin());
+        detail::copy_range(s.begin() + pos, s.begin() + pos + n, begin());
     }
 
     /**
@@ -1900,7 +429,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @note Uses .data() and .size() methods from string view interface
      */
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> and
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> and
                  not std::is_convertible_v<const StringViewLike&, const Char*>)
     auto operator=(const StringViewLike& s) -> basic_small_string& {
         return assign(s.data(), s.size());
@@ -1966,13 +495,13 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         }
         if (this == &str) [[unlikely]] {
             // erase the other part
-            count = std::min<size_t>(count, other_size - pos);
+            count = detail::min_val<size_t>(count, other_size - pos);
             auto* buffer = buffer_type::get_buffer();
             std::memmove(buffer, buffer + pos, count);
             buffer_type::set_size(static_cast<size_type>(count));
             return *this;
         }
-        return assign<Safe>(str.data() + pos, std::min<size_t>(count, other_size - pos));
+        return assign<Safe>(str.data() + pos, detail::min_val<size_t>(count, other_size - pos));
     }
 
     /**
@@ -2091,7 +620,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @note Uses .data() and .size() methods from string view interface
      */
     template <class StringViewLike, bool Safe = true>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> and
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> and
                  not std::is_convertible_v<const StringViewLike&, const Char*>)
     auto assign(const StringViewLike& s) -> basic_small_string& {
         return assign<Safe>(s.data(), s.size());
@@ -2109,9 +638,9 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      */
     template <class StringViewLike, bool Safe = true>
         requires(std::is_convertible_v<const StringViewLike&, const Char*> and
-                 not std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>>)
+                 not std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>>)
     auto assign(const StringViewLike& s, size_t pos, size_t n = npos) -> basic_small_string& {
-        return assign<Safe>(s + pos, std::min<size_t>(n, s.size() - pos));
+        return assign<Safe>(s + pos, detail::min_val<size_t>(n, s.size() - pos));
     }
 
     /**
@@ -2385,11 +914,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * the buffer largest size is 1 << 15, the cap occupy 2 bytes, so the max size is 1 << 15 - 2, is 65534
      */
     [[nodiscard, gnu::always_inline]] constexpr auto max_size() const noexcept -> size_type {
-        if constexpr (NullTerminated) {
-            return std::numeric_limits<size_type>::max() - sizeof(struct buffer_type_and_size<size_type>) - 1;
-        } else {
-            return std::numeric_limits<size_type>::max() - sizeof(struct buffer_type_and_size<size_type>);
-        }
+        return Core<Char, NullTerminated>::max_long_buffer_size();
     }
 
     /**
@@ -2435,7 +960,9 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         auto cap_and_type = buffer_type::calculate_new_buffer_size(size);
         if (cap > cap_and_type.buffer_size) {  // the cap is larger than the best cap, so need to shrink
             basic_small_string new_str{initialized_later{}, cap_and_type, size, buffer_type::get_allocator()};
-            std::memcpy(new_str.data(), data(), size);
+            if (size > 0) [[likely]] {
+                std::memcpy(new_str.data(), data(), size);
+            }
             swap(new_str);
         }
 
@@ -2650,7 +1177,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return Iterator to the first inserted character
      */
     template <class StringViewLike, bool Safe = true>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     constexpr auto insert(const_iterator pos, const StringViewLike& t) -> iterator {
         auto index = pos - begin();
@@ -2669,7 +1196,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return Iterator to the first inserted character
      */
     template <class StringViewLike, bool Safe = true>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     constexpr auto insert(const_iterator pos, const StringViewLike& t, size_t pos2, size_t count = npos) -> iterator {
         auto sub = t.substr(pos2, count);
@@ -2692,7 +1219,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
             SMALLSTRING_THROW_OUT_OF_RANGE("erase: index is out of range");
         }
         // calc the real count
-        size_t real_count = std::min(count, old_size - index);
+        size_t real_count = detail::min_val(count, old_size - index);
         if (real_count == 0) [[unlikely]] {
             // do nothing
             return *this;
@@ -2742,10 +1269,11 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     template <bool Safe = true>
     [[gnu::always_inline]] inline void push_back(Char c) {
         if constexpr (Safe) {
-            this->template allocate_more<buffer_type::Need0::No>(1UL);
+            *buffer_type::prepare_append(1U) = c;
+        } else {
+            data()[size()] = c;
+            buffer_type::increase_size(1);
         }
-        data()[size()] = c;
-        buffer_type::increase_size(1);
     }
 
     /**
@@ -2818,7 +1346,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
             // do nothing
             return *this;
         }
-        count = std::min(count, other.size() - pos);
+        count = detail::min_val(count, other.size() - pos);
         return append<Safe>(other.data() + pos, count);
     }
 
@@ -2920,7 +1448,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return Reference to this string
      */
     template <class StringViewLike, bool Safe = true>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     constexpr auto append(const StringViewLike& t) -> basic_small_string& {
         return append<Safe>(t.data(), t.size());
@@ -2936,7 +1464,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return Reference to this string
      */
     template <class StringViewLike, bool Safe = true>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     constexpr auto append(const StringViewLike& s, size_t pos, size_t count = npos) -> basic_small_string& {
         if (count == npos or count + pos > s.size()) {
@@ -3003,7 +1531,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @note Equivalent to append(t)
      */
     template <class StringViewLike, bool Safe = true>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     auto operator+=(const StringViewLike& t) -> basic_small_string& {
         return append<Safe>(t);
@@ -3031,7 +1559,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
             // just erase the data
             return erase(pos, count);
         }
-        count = std::min(count, old_size - pos);
+        count = detail::min_val(count, old_size - pos);
 
         if ((count >= old_size - pos) and count2 <= (cap - pos)) {
             // copy the data to pos, and no need to move the right part
@@ -3058,7 +1586,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         p += pos;
         std::memset(p, ch, count2);
         p += count2;
-        std::copy(begin() + pos + count, end(), p);
+        detail::copy_range(begin() + pos + count, end(), p);
         *this = std::move(ret);
         return *this;
     }
@@ -3083,7 +1611,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         if (count2 == 0) [[unlikely]] {
             return erase(pos, count);
         }
-        count = std::min(count, (old_size - pos));
+        count = detail::min_val(count, (old_size - pos));
 
         if ((count >= old_size - pos) and count2 <= (cap - pos)) {  // count == npos still >= old_size - pos.
             // copy the data to pos, and no need to move the right part
@@ -3109,7 +1637,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         // copy the new data
         std::memcpy(p, str, count2);
         p += count2;
-        std::copy(begin() + pos + count, end(), p);
+        detail::copy_range(begin() + pos + count, end(), p);
         *this = std::move(ret);
         return *this;
     }
@@ -3267,7 +1795,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @note Uses .data() and .size() methods from string view interface
      */
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     auto replace(const_iterator first, const_iterator last, const StringViewLike& view) -> basic_small_string& {
         return replace(first, last, view.data(), view.size());
@@ -3285,14 +1813,14 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @note Extracts substring from view using data() + pos2
      */
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     auto replace(size_t pos, size_t count, const StringViewLike& view, size_t pos2, size_t count2 = npos)
       -> basic_small_string& {
         if (pos2 > view.size()) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("replace: pos2 is out of range");
         }
-        count2 = std::min(count2, view.size() - pos2);
+        count2 = detail::min_val(count2, view.size() - pos2);
         const auto* source = view.data();
         if (pos2 != 0) source += pos2;
         return replace(pos, count, source, count2);
@@ -3452,7 +1980,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return Position of first match, or npos if not found
      */
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     [[nodiscard]] constexpr auto find(const StringViewLike& view, size_t pos = 0) const -> size_t {
         return find(view.data(), pos, view.size());
@@ -3484,7 +2012,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     [[nodiscard]] constexpr auto rfind(const Char* str, size_t pos, size_t str_length) const -> size_t {
         auto current_size = buffer_type::size();
         if (str_length <= current_size) [[likely]] {
-            pos = std::min(pos, current_size - str_length);
+            pos = detail::min_val(pos, current_size - str_length);
             const auto* buffer_ptr = buffer_type::get_buffer();
             do {
                 if (traits_type::compare(buffer_ptr + pos, str, str_length) == 0) {
@@ -3523,7 +2051,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return Position of last match, or npos if not found
      */
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     [[nodiscard]] constexpr auto rfind(const StringViewLike& view, size_t pos = npos) const -> size_t {
         return rfind(view.data(), pos, view.size());
@@ -3599,7 +2127,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return Position of first matching character, or npos if not found
      */
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     [[nodiscard]] constexpr auto find_first_of(const StringViewLike& view, size_t pos = 0) const -> size_t {
         return find_first_of(view.data(), pos, view.size());
@@ -3663,7 +2191,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return Position of first non-matching character, or npos if not found
      */
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     [[nodiscard]] constexpr auto find_first_not_of(const StringViewLike& view, size_t pos = 0) const -> size_t {
         return find_first_not_of(view.data(), pos, view.size());
@@ -3731,7 +2259,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return Position of the last occurrence of any character from view, or npos if not found
      */
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     [[nodiscard]] constexpr auto find_last_of(const StringViewLike& view, size_t pos = npos) const -> size_t {
         return find_last_of(view.data(), pos, view.size());
@@ -3790,7 +2318,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     }
 
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     /**
      * @brief Finds the last character that is not in a string-like object.
@@ -3820,12 +2348,20 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @note Standard three-way comparison semantics
      * @note Optimized to use get_string_view() for single-switch access to ptr+size
      */
-    [[nodiscard]] constexpr auto compare(const basic_small_string& other) const noexcept -> int {
-        // Use get_string_view() to get ptr+size in one switch instead of separate data()+size() calls
-        auto lhs = buffer_type::get_string_view();
-        auto rhs = other.get_string_view();
-        auto r = traits_type::compare(lhs.data(), rhs.data(), std::min(lhs.size(), rhs.size()));
-        return r != 0 ? r : lhs.size() > rhs.size() ? 1 : lhs.size() < rhs.size() ? -1 : 0;
+    [[nodiscard, gnu::always_inline]] constexpr auto view() const noexcept -> std::basic_string_view<Char, Traits> {
+        return buffer_type::get_string_view();
+    }
+
+    [[nodiscard, gnu::always_inline]] auto equals(const basic_small_string& other) const noexcept -> bool {
+        return buffer_type::equals(other);
+    }
+
+    [[nodiscard, gnu::always_inline]] auto equals(const Char* rhs_data, size_t rhs_size) const noexcept -> bool {
+        return buffer_type::equals(rhs_data, rhs_size);
+    }
+
+    [[nodiscard, gnu::always_inline]] constexpr auto compare(const basic_small_string& other) const noexcept -> int {
+        return buffer_type::compare(other);
     }
     /**
      * @brief Compares substring of this string with another string
@@ -3852,7 +2388,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         if (pos2 > other.size()) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("compare: pos2 is out of range");
         }
-        count2 = std::min(count2, (other.size() - pos2));
+        count2 = detail::min_val(count2, (other.size() - pos2));
         return compare(pos1, count1, other.data() + pos2, count2);
     }
     /**
@@ -3893,8 +2429,8 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
             SMALLSTRING_THROW_OUT_OF_RANGE("compare: pos1 is out of range");
         }
         // make sure the count1 is valid, if count1 > size() - pos1, set count1 = size() - pos1
-        count1 = std::min(count1, (size() - pos1));
-        auto r = traits_type::compare(data() + pos1, str, std::min<size_t>(count1, count2));
+        count1 = detail::min_val(count1, (size() - pos1));
+        auto r = traits_type::compare(data() + pos1, str, detail::min_val<size_t>(count1, count2));
         return r != 0 ? r : count1 > count2 ? 1 : count1 < count2 ? -1 : 0;
     }
 
@@ -3905,31 +2441,31 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return Negative value if this < view, 0 if equal, positive if this > view
      */
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     [[nodiscard]] constexpr auto compare(const StringViewLike& view) const noexcept -> int {
         auto this_size = size();
         auto view_size = view.size();
-        auto r = traits_type::compare(data(), view.data(), std::min<size_t>(this_size, view_size));
+        auto r = traits_type::compare(data(), view.data(), detail::min_val<size_t>(this_size, view_size));
         return r != 0 ? r : this_size > view_size ? 1 : this_size < view_size ? -1 : 0;
     }
 
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     [[nodiscard]] constexpr auto compare(size_t pos, size_t count, const StringViewLike& view) const -> int {
         return compare(pos, count, view.data(), view.size());
     }
 
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     [[nodiscard]] constexpr auto compare(size_t pos1, size_t count1, const StringViewLike& view, size_t pos2,
                                          size_t count2 = npos) const -> int {
         if (pos2 > view.size()) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("compare: pos2 is out of range");
         }
-        count2 = std::min<size_t>(count2, view.size() - pos2);
+        count2 = detail::min_val<size_t>(count2, view.size() - pos2);
         return compare(pos1, count1, view.data() + pos2, count2);
     }
 
@@ -3939,7 +2475,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return true if string starts with view, false otherwise
      * @note C++20-compatible starts_with functionality
      */
-    [[nodiscard]] constexpr auto starts_with(std::basic_string_view<Char> view) const noexcept -> bool {
+    [[nodiscard]] constexpr auto starts_with(std::basic_string_view<Char, Traits> view) const noexcept -> bool {
         return size() >= view.size() && compare(0, view.size(), view.data(), view.size()) == 0;
     }
 
@@ -3967,7 +2503,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @param view String view to check for at the end
      * @return true if the string ends with view, false otherwise
      */
-    [[nodiscard]] constexpr auto ends_with(std::basic_string_view<Char> view) const noexcept -> bool {
+    [[nodiscard]] constexpr auto ends_with(std::basic_string_view<Char, Traits> view) const noexcept -> bool {
         return size() >= view.size() && compare(size() - view.size(), view.size(), view.data(), view.size()) == 0;
     }
 
@@ -3995,7 +2531,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @param view String view to search for
      * @return true if the string contains view, false otherwise
      */
-    [[nodiscard]] constexpr auto contains(std::basic_string_view<Char> view) const noexcept -> bool {
+    [[nodiscard]] constexpr auto contains(std::basic_string_view<Char, Traits> view) const noexcept -> bool {
         return find(view) != npos;
     }
 
@@ -4026,7 +2562,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
             SMALLSTRING_THROW_OUT_OF_RANGE("substr: pos is out of range");
         }
 
-        return basic_small_string{data() + pos, static_cast<size_type>(std::min<size_t>(count, current_size - pos)),
+        return basic_small_string{data() + pos, static_cast<size_type>(detail::min_val<size_t>(count, current_size - pos)),
                                   get_allocator()};
     }
 
@@ -4426,1130 +2962,109 @@ inline auto operator+(Char lhs, basic_small_string<Char, Buffer, Core, Traits, A
  * @note Uses compare() method for efficient string comparison
  * @complexity Linear in the length of the shorter string
  */
+// C++20/23 comparison operators (== and <=> synthesize !=, <, <=, >, >= and reversed operand orders).
 template <typename Char,
           template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
           template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator<=>(
+[[nodiscard, gnu::always_inline]] inline auto operator==(
+  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
+  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
+    return lhs.equals(rhs);
+}
+
+template <typename Char,
+          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
+          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
+[[nodiscard, gnu::always_inline]] inline auto operator<=>(
   const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
   const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept
   -> std::strong_ordering {
     return lhs.compare(rhs) <=> 0;
 }
 
-/**
- * @name Equality comparison operators
- * @{
- */
-
-/**
- * @brief Tests two basic_small_string objects for equality.
- *
- * Compares two strings for equality by first checking their sizes and then
- * comparing their contents character by character.
- *
- * @param lhs Left-hand side string
- * @param rhs Right-hand side string
- * @return true if both strings have the same size and content, false otherwise
- *
- * @complexity Linear in the length of the strings in the worst case, but optimized
- *             with early size check that runs in constant time
- * @note This function is noexcept and will not throw any exceptions
- */
 template <typename Char,
           template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator==(
+          template <typename, bool> class Core, class Traits, class Allocator, class STDAllocator, bool NullTerminated,
+          float Growth>
+[[nodiscard, gnu::always_inline]] inline auto operator==(
   const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return lhs.size() == rhs.size() and std::equal(lhs.begin(), lhs.end(), rhs.begin());
+  const std::basic_string<Char, Traits, STDAllocator>& rhs) noexcept -> bool {
+    return lhs.equals(rhs.data(), rhs.size());
 }
 
-/**
- * @brief Tests two basic_small_string objects for inequality.
- *
- * Compares two strings for inequality. This is the logical negation of operator==.
- *
- * @param lhs Left-hand side string
- * @param rhs Right-hand side string
- * @return true if the strings differ in size or content, false if they are equal
- *
- * @complexity Same as operator==: Linear in the length of the strings in the worst case,
- *             with constant time size check optimization
- * @note This function is noexcept and will not throw any exceptions
- */
 template <typename Char,
           template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator!=(
+          template <typename, bool> class Core, class Traits, class Allocator, class STDAllocator, bool NullTerminated,
+          float Growth>
+[[nodiscard, gnu::always_inline]] inline auto operator<=>(
   const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return not(lhs == rhs);
+  const std::basic_string<Char, Traits, STDAllocator>& rhs) noexcept -> std::strong_ordering {
+    return lhs.view().compare(std::basic_string_view<Char, Traits>(rhs.data(), rhs.size())) <=> 0;
 }
 
-/**
- * @name Relational comparison operators
- * @{
- */
-
-/**
- * @brief Tests if left string is lexicographically greater than right string.
- *
- * Performs lexicographical comparison using the compare() method.
- *
- * @param lhs Left-hand side string
- * @param rhs Right-hand side string
- * @return true if lhs is lexicographically greater than rhs, false otherwise
- *
- * @complexity Linear in the length of the shorter string in the worst case
- * @note This function is noexcept and uses lexicographical ordering based on character traits
- */
 template <typename Char,
           template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
           template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator>(
+[[nodiscard, gnu::always_inline]] inline auto operator==(
   const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return lhs.compare(rhs) > 0;
+  const Char* rhs) noexcept -> bool {
+    return lhs.equals(rhs, Traits::length(rhs));
 }
 
-/**
- * @brief Tests if left string is lexicographically less than right string.
- *
- * Performs lexicographical comparison using the compare() method.
- *
- * @param lhs Left-hand side string
- * @param rhs Right-hand side string
- * @return true if lhs is lexicographically less than rhs, false otherwise
- *
- * @complexity Linear in the length of the shorter string in the worst case
- * @note This function is noexcept and uses lexicographical ordering based on character traits
- */
 template <typename Char,
           template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
           template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator<(
+[[nodiscard, gnu::always_inline]] inline auto operator<=>(
   const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return lhs.compare(rhs) < 0;
+  const Char* rhs) noexcept -> std::strong_ordering {
+    return lhs.view().compare(std::basic_string_view<Char, Traits>(rhs, Traits::length(rhs))) <=> 0;
 }
 
-/**
- * @brief Tests if left string is lexicographically greater than or equal to right string.
- *
- * Performs lexicographical comparison by negating the less-than operator.
- *
- * @param lhs Left-hand side string
- * @param rhs Right-hand side string
- * @return true if lhs is lexicographically greater than or equal to rhs, false otherwise
- *
- * @complexity Same as operator<: Linear in the length of the shorter string in the worst case
- * @note This function is noexcept and is implemented as the logical negation of operator<
- */
 template <typename Char,
           template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
           template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator>=(
+[[nodiscard, gnu::always_inline]] inline auto operator==(
   const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return not(lhs < rhs);
+  std::basic_string_view<Char, Traits> rhs) noexcept -> bool {
+    return lhs.equals(rhs.data(), rhs.size());
 }
 
-/**
- * @brief Tests if left string is lexicographically less than or equal to right string.
- *
- * Performs lexicographical comparison by negating the greater-than operator.
- *
- * @param lhs Left-hand side string
- * @param rhs Right-hand side string
- * @return true if lhs is lexicographically less than or equal to rhs, false otherwise
- *
- * @complexity Same as operator>: Linear in the length of the shorter string in the worst case
- * @note This function is noexcept and is implemented as the logical negation of operator>
- */
 template <typename Char,
           template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
           template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator<=(
+[[nodiscard, gnu::always_inline]] inline auto operator<=>(
   const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return not(lhs > rhs);
+  std::basic_string_view<Char, Traits> rhs) noexcept -> std::strong_ordering {
+    return lhs.view().compare(rhs) <=> 0;
 }
 
-/**
- * @}
- */
-
-// basic_string compatibility routines
-/**
- * @brief Three-way comparison operator between basic_small_string and std::basic_string
- * @param lhs Left-hand side basic_small_string
- * @param rhs Right-hand side std::basic_string
- * @return std::strong_ordering result of lexicographical comparison
- * @note Uses compare() method for efficient string comparison
- * @complexity Linear in the length of the shorter string
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, class STDAllocator, bool NullTerminated,
-          float Growth>
-inline auto operator<=>(const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-                        const std::basic_string<Char, Traits, STDAllocator>& rhs) noexcept -> std::strong_ordering {
-    auto lhs_size = lhs.size();
-    auto rhs_size = rhs.size();
-    Assert(lhs_size <= std::numeric_limits<typename std::remove_reference_t<decltype(lhs)>::size_type>::max(),
-           "lhs size exceeds size_type maximum");
-    Assert(rhs_size <= std::numeric_limits<typename std::remove_reference_t<decltype(lhs)>::size_type>::max(),
-           "rhs size exceeds size_type maximum");
-    return lhs.compare(0, static_cast<typename std::remove_reference_t<decltype(lhs)>::size_type>(lhs_size), rhs.data(),
-                       static_cast<typename std::remove_reference_t<decltype(lhs)>::size_type>(rhs_size)) <=> 0;
-}
-
-/**
- * @brief Three-way comparison operator between std::basic_string and basic_small_string
- * @param lhs Left-hand side std::basic_string
- * @param rhs Right-hand side basic_small_string
- * @return std::strong_ordering result of lexicographical comparison
- * @note Uses compare() method for efficient string comparison
- * @complexity Linear in the length of the shorter string
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, class STDAllocator, bool NullTerminated,
-          float Growth>
-inline auto operator<=>(
-  const std::basic_string<Char, Traits, STDAllocator>& lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept
-  -> std::strong_ordering {
-    auto rhs_size = rhs.size();
-    auto lhs_size = lhs.size();
-    Assert(rhs_size <= std::numeric_limits<typename std::remove_reference_t<decltype(rhs)>::size_type>::max(),
-           "rhs size exceeds size_type maximum");
-    Assert(lhs_size <= std::numeric_limits<typename std::remove_reference_t<decltype(rhs)>::size_type>::max(),
-           "lhs size exceeds size_type maximum");
-    return 0 <=> rhs.compare(0, static_cast<typename std::remove_reference_t<decltype(rhs)>::size_type>(rhs_size),
-                             lhs.data(),
-                             static_cast<typename std::remove_reference_t<decltype(rhs)>::size_type>(lhs_size));
-}
-
-/**
- * @brief Three-way comparison operator between basic_small_string and C-style string
- * @param lhs Left-hand side basic_small_string
- * @param rhs Right-hand side C-style string (null-terminated)
- * @return std::strong_ordering result of lexicographical comparison
- * @note Uses compare() method and computes C-string length
- * @complexity Linear in the length of the shorter string (includes C-string length computation)
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator<=>(const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-                        const Char* rhs) noexcept -> std::strong_ordering {
-    auto lhs_size = lhs.size();
-    auto rhs_len = Traits::length(rhs);
-    Assert(lhs_size <= std::numeric_limits<typename std::remove_reference_t<decltype(lhs)>::size_type>::max(),
-           "lhs size exceeds size_type maximum");
-    Assert(rhs_len <= std::numeric_limits<typename std::remove_reference_t<decltype(lhs)>::size_type>::max(),
-           "rhs length exceeds size_type maximum");
-    return lhs.compare(0, static_cast<typename std::remove_reference_t<decltype(lhs)>::size_type>(lhs_size), rhs,
-                       static_cast<typename std::remove_reference_t<decltype(lhs)>::size_type>(rhs_len)) <=> 0;
-}
-
-/**
- * @brief Three-way comparison operator between C-style string and basic_small_string
- * @param lhs Left-hand side C-style string (null-terminated)
- * @param rhs Right-hand side basic_small_string
- * @return std::strong_ordering result of lexicographical comparison
- * @note Uses Traits::compare() and computes C-string length
- * @complexity Linear in the length of the shorter string (includes C-string length computation)
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator<=>(
-  const Char* lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept
-  -> std::strong_ordering {
-    auto rhs_size = rhs.size();
-    auto lhs_size = Traits::length(lhs);
-    auto r = Traits::compare(lhs, rhs.data(), std::min<decltype(rhs_size)>(lhs_size, rhs_size));
-    return r != 0 ? r <=> 0 : lhs_size <=> rhs_size;
-}
-
-/**
- * @brief Three-way comparison operator between basic_small_string and std::string_view
- * @param lhs Left-hand side basic_small_string
- * @param rhs Right-hand side std::string_view
- * @return std::strong_ordering result of lexicographical comparison
- * @note Uses compare() method for efficient string comparison
- * @complexity Linear in the length of the shorter string
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator<=>(const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-                        std::string_view rhs) noexcept -> std::strong_ordering {
-    auto lhs_size = lhs.size();
-    auto rhs_size = rhs.size();
-    Assert(lhs_size <= std::numeric_limits<typename std::remove_reference_t<decltype(lhs)>::size_type>::max(),
-           "lhs size exceeds size_type maximum");
-    Assert(rhs_size <= std::numeric_limits<typename std::remove_reference_t<decltype(lhs)>::size_type>::max(),
-           "rhs size exceeds size_type maximum");
-    return lhs.compare(0, static_cast<typename std::remove_reference_t<decltype(lhs)>::size_type>(lhs_size), rhs.data(),
-                       static_cast<typename std::remove_reference_t<decltype(lhs)>::size_type>(rhs_size)) <=> 0;
-}
-
-/**
- * @brief Three-way comparison operator between std::string_view and basic_small_string
- * @param lhs Left-hand side std::string_view
- * @param rhs Right-hand side basic_small_string
- * @return std::strong_ordering result of lexicographical comparison
- * @note Uses compare() method for efficient string comparison
- * @complexity Linear in the length of the shorter string
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator<=>(
-  std::string_view lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept
-  -> std::strong_ordering {
-    auto rhs_size = rhs.size();
-    auto lhs_size = lhs.size();
-    Assert(rhs_size <= std::numeric_limits<typename std::remove_reference_t<decltype(rhs)>::size_type>::max(),
-           "rhs size exceeds size_type maximum");
-    Assert(lhs_size <= std::numeric_limits<typename std::remove_reference_t<decltype(rhs)>::size_type>::max(),
-           "lhs size exceeds size_type maximum");
-    return 0 <=> rhs.compare(0, static_cast<typename std::remove_reference_t<decltype(rhs)>::size_type>(rhs_size),
-                             lhs.data(),
-                             static_cast<typename std::remove_reference_t<decltype(rhs)>::size_type>(lhs_size));
-}
-
-/**
- * @brief Tests a basic_small_string and std::basic_string for equality.
- *
- * Compares a basic_small_string with a std::basic_string for equality.
- *
- * @param lhs Left-hand side basic_small_string
- * @param rhs Right-hand side std::basic_string
- * @return true if both strings have the same size and content, false otherwise
- *
- * @complexity Linear in the length of the strings in the worst case, with constant time size check
- * @note This function is noexcept and provides interoperability with std::basic_string
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, class STDAllocator, bool NullTerminated,
-          float Growth>
-inline auto operator==(const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-                       const std::basic_string<Char, Traits, STDAllocator>& rhs) noexcept -> bool {
-    return lhs.size() == rhs.size() and std::equal(lhs.begin(), lhs.end(), rhs.begin());
-}
-
-/**
- * @brief Tests a std::basic_string and basic_small_string for equality.
- *
- * Compares a std::basic_string with a basic_small_string for equality.
- *
- * @param lhs Left-hand side std::basic_string
- * @param rhs Right-hand side basic_small_string
- * @return true if both strings have the same size and content, false otherwise
- *
- * @complexity Linear in the length of the strings in the worst case, with constant time size check
- * @note This function is noexcept and provides interoperability with std::basic_string
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, class STDAllocator, bool NullTerminated,
-          float Growth>
-inline auto operator==(
-  const std::basic_string<Char, Traits, STDAllocator>& lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return lhs.size() == rhs.size() and std::equal(lhs.begin(), lhs.end(), rhs.begin());
-}
-
-/**
- * @brief Tests a C-style string and basic_small_string for equality.
- *
- * Compares a null-terminated C-style string with a basic_small_string for equality.
- *
- * @param lhs Left-hand side null-terminated string
- * @param rhs Right-hand side basic_small_string
- * @return true if the strings have the same length and content, false otherwise
- *
- * @complexity Linear in the length of the strings (requires computing C-string length)
- * @note This function is noexcept and provides interoperability with C-style strings
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator==(
-  const Char* lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return rhs.size() == Traits::length(lhs) and std::equal(rhs.begin(), rhs.end(), lhs);
-}
-
-/**
- * @brief Tests a basic_small_string and C-style string for equality.
- *
- * Compares a basic_small_string with a null-terminated C-style string for equality.
- *
- * @param lhs Left-hand side basic_small_string
- * @param rhs Right-hand side null-terminated string
- * @return true if the strings have the same length and content, false otherwise
- *
- * @complexity Linear in the length of the strings (requires computing C-string length)
- * @note This function is noexcept and provides interoperability with C-style strings
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator==(const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-                       const Char* rhs) noexcept -> bool {
-    return lhs.size() == Traits::length(rhs) and std::equal(lhs.begin(), lhs.end(), rhs);
-}
-
-/**
- * @brief Tests a basic_small_string and std::string_view for equality.
- *
- * Compares a basic_small_string with a std::string_view for equality.
- *
- * @param lhs Left-hand side basic_small_string
- * @param rhs Right-hand side std::string_view
- * @return true if both strings have the same size and content, false otherwise
- *
- * @complexity Linear in the length of the strings in the worst case, with constant time size check
- * @note This function is noexcept and provides interoperability with std::string_view
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator==(const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-                       std::string_view rhs) noexcept -> bool {
-    return lhs.size() == rhs.size() and std::equal(lhs.begin(), lhs.end(), rhs.begin());
-}
-
-/**
- * @brief Tests a std::string_view and basic_small_string for equality.
- *
- * Compares a std::string_view with a basic_small_string for equality.
- *
- * @param lhs Left-hand side std::string_view
- * @param rhs Right-hand side basic_small_string
- * @return true if both strings have the same size and content, false otherwise
- *
- * @complexity Linear in the length of the strings in the worst case, with constant time size check
- * @note This function is noexcept and provides interoperability with std::string_view
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator==(
-  std::string_view lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return lhs.size() == rhs.size() and std::equal(lhs.begin(), lhs.end(), rhs.begin());
-}
-
-/**
- * @brief Tests a basic_small_string and std::basic_string for inequality.
- *
- * Compares a basic_small_string with a std::basic_string for inequality.
- * This is the logical negation of the corresponding operator==.
- *
- * @param lhs Left-hand side basic_small_string
- * @param rhs Right-hand side std::basic_string
- * @return true if the strings differ in size or content, false if they are equal
- *
- * @complexity Same as operator==: Linear in the length of strings, with size check optimization
- * @note This function is noexcept and provides interoperability with std::basic_string
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, class STDAllocator, bool NullTerminated,
-          float Growth>
-inline auto operator!=(const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-                       const std::basic_string<Char, Traits, STDAllocator>& rhs) noexcept -> bool {
-    return !(lhs == rhs);
-}
-
-/**
- * @brief Tests a std::basic_string and basic_small_string for inequality.
- *
- * Compares a std::basic_string with a basic_small_string for inequality.
- * This is the logical negation of the corresponding operator==.
- *
- * @param lhs Left-hand side std::basic_string
- * @param rhs Right-hand side basic_small_string
- * @return true if the strings differ in size or content, false if they are equal
- *
- * @complexity Same as operator==: Linear in the length of strings, with size check optimization
- * @note This function is noexcept and provides interoperability with std::basic_string
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, class STDAllocator, bool NullTerminated,
-          float Growth>
-inline auto operator!=(
-  const std::basic_string<Char, Traits, STDAllocator>& lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return !(lhs == rhs);
-}
-
-/**
- * @brief Tests a basic_small_string and C-style string for inequality.
- *
- * Compares a basic_small_string with a null-terminated C-style string for inequality.
- * This is the logical negation of the corresponding operator==.
- *
- * @param lhs Left-hand side basic_small_string
- * @param rhs Right-hand side null-terminated string
- * @return true if the strings differ in length or content, false if they are equal
- *
- * @complexity Same as operator==: Linear in the length of strings (requires C-string length computation)
- * @note This function is noexcept and provides interoperability with C-style strings
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator!=(const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-                       const Char* rhs) noexcept -> bool {
-    return !(lhs == rhs);
-}
-
-/**
- * @brief Tests a C-style string and basic_small_string for inequality.
- *
- * Compares a null-terminated C-style string with a basic_small_string for inequality.
- * This is the logical negation of the corresponding operator==.
- *
- * @param lhs Left-hand side null-terminated string
- * @param rhs Right-hand side basic_small_string
- * @return true if the strings differ in length or content, false if they are equal
- *
- * @complexity Same as operator==: Linear in the length of strings (requires C-string length computation)
- * @note This function is noexcept and provides interoperability with C-style strings
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator!=(
-  const Char* lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return !(lhs == rhs);
-}
-
-/**
- * @brief Tests a basic_small_string and std::string_view for inequality.
- *
- * Compares a basic_small_string with a std::string_view for inequality.
- * This is the logical negation of the corresponding operator==.
- *
- * @param lhs Left-hand side basic_small_string
- * @param rhs Right-hand side std::string_view
- * @return true if the strings differ in size or content, false if they are equal
- *
- * @complexity Same as operator==: Linear in the length of strings, with size check optimization
- * @note This function is noexcept and provides interoperability with std::string_view
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator!=(const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-                       std::string_view rhs) noexcept -> bool {
-    return !(lhs == rhs);
-}
-
-/**
- * @brief Tests a std::string_view and basic_small_string for inequality.
- *
- * Compares a std::string_view with a basic_small_string for inequality.
- * This is the logical negation of the corresponding operator==.
- *
- * @param lhs Left-hand side std::string_view
- * @param rhs Right-hand side basic_small_string
- * @return true if the strings differ in size or content, false if they are equal
- *
- * @complexity Same as operator==: Linear in the length of strings, with size check optimization
- * @note This function is noexcept and provides interoperability with std::string_view
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator!=(
-  std::string_view lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return !(lhs == rhs);
-}
-
-/**
- * @brief Tests if a basic_small_string is lexicographically less than a std::basic_string.
- *
- * Performs lexicographical comparison using the compare() method.
- *
- * @param lhs Left-hand side basic_small_string
- * @param rhs Right-hand side std::basic_string
- * @return true if lhs is lexicographically less than rhs, false otherwise
- *
- * @complexity Linear in the length of the shorter string in the worst case
- * @note This function is noexcept and provides interoperability with std::basic_string
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, class STDAllocator, bool NullTerminated,
-          float Growth>
-inline auto operator<(const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-                      const std::basic_string<Char, Traits, STDAllocator>& rhs) noexcept -> bool {
-    return lhs.compare(rhs) < 0;
-}
-
-/**
- * @brief Tests if a std::basic_string is lexicographically less than a basic_small_string.
- *
- * Performs lexicographical comparison using the basic_small_string's compare() method.
- *
- * @param lhs Left-hand side std::basic_string
- * @param rhs Right-hand side basic_small_string
- * @return true if lhs is lexicographically less than rhs, false otherwise
- *
- * @complexity Linear in the length of the shorter string in the worst case
- * @note This function is noexcept and provides interoperability with std::basic_string
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, class STDAllocator, bool NullTerminated,
-          float Growth>
-inline auto operator<(
-  const std::basic_string<Char, Traits, STDAllocator>& lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return rhs.compare(lhs) > 0;
-}
-
-/**
- * @brief Tests if a basic_small_string is lexicographically less than a C-style string.
- *
- * Performs lexicographical comparison using the compare() method.
- *
- * @param lhs Left-hand side basic_small_string
- * @param rhs Right-hand side null-terminated string
- * @return true if lhs is lexicographically less than rhs, false otherwise
- *
- * @complexity Linear in the length of the shorter string (requires computing C-string length)
- * @note This function is noexcept and provides interoperability with C-style strings
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator<(const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-                      const Char* rhs) noexcept -> bool {
-    return lhs.compare(rhs) < 0;
-}
-
-/**
- * @brief Tests if a C-style string is lexicographically less than a basic_small_string.
- *
- * Performs lexicographical comparison using the basic_small_string's compare() method.
- *
- * @param lhs Left-hand side null-terminated string
- * @param rhs Right-hand side basic_small_string
- * @return true if lhs is lexicographically less than rhs, false otherwise
- *
- * @complexity Linear in the length of the shorter string (requires computing C-string length)
- * @note This function is noexcept and provides interoperability with C-style strings
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator<(
-  const Char* lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return rhs.compare(lhs) > 0;
-}
-
-/**
- * @brief Tests if a basic_small_string is lexicographically less than a std::string_view.
- *
- * Performs lexicographical comparison using the compare() method.
- *
- * @param lhs Left-hand side basic_small_string
- * @param rhs Right-hand side std::string_view
- * @return true if lhs is lexicographically less than rhs, false otherwise
- *
- * @complexity Linear in the length of the shorter string in the worst case
- * @note This function is noexcept and provides interoperability with std::string_view
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator<(const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-                      std::string_view rhs) noexcept -> bool {
-    return lhs.compare(rhs) < 0;
-}
-
-/**
- * @brief Tests if a std::string_view is lexicographically less than a basic_small_string.
- *
- * Performs lexicographical comparison using the basic_small_string's compare() method.
- *
- * @param lhs Left-hand side std::string_view
- * @param rhs Right-hand side basic_small_string
- * @return true if lhs is lexicographically less than rhs, false otherwise
- *
- * @complexity Linear in the length of the shorter string in the worst case
- * @note This function is noexcept and provides interoperability with std::string_view
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator<(
-  std::string_view lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return rhs.compare(lhs) > 0;
-}
-
-/**
- * @brief Tests if a std::basic_string is lexicographically greater than a basic_small_string.
- *
- * Performs lexicographical comparison using the basic_small_string's compare() method.
- *
- * @param lhs Left-hand side std::basic_string
- * @param rhs Right-hand side basic_small_string
- * @return true if lhs is lexicographically greater than rhs, false otherwise
- *
- * @complexity Linear in the length of the shorter string in the worst case
- * @note This function is noexcept and provides interoperability with std::basic_string
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, class STDAllocator, bool NullTerminated,
-          float Growth>
-inline auto operator>(
-  const std::basic_string<Char, Traits, STDAllocator>& lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return rhs.compare(lhs) < 0;
-}
-
-/**
- * @brief Tests if a C-style string is lexicographically greater than a basic_small_string.
- *
- * Performs lexicographical comparison using the basic_small_string's compare() method.
- *
- * @param lhs Left-hand side null-terminated string
- * @param rhs Right-hand side basic_small_string
- * @return true if lhs is lexicographically greater than rhs, false otherwise
- *
- * @complexity Linear in the length of the shorter string (requires computing C-string length)
- * @note This function is noexcept and provides interoperability with C-style strings
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator>(
-  const Char* lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return rhs.compare(lhs) < 0;
-}
-
-/**
- * @brief Tests if a basic_small_string is lexicographically greater than a C-style string.
- *
- * Performs lexicographical comparison using the compare() method.
- *
- * @param lhs Left-hand side basic_small_string
- * @param rhs Right-hand side null-terminated string
- * @return true if lhs is lexicographically greater than rhs, false otherwise
- *
- * @complexity Linear in the length of the shorter string (requires computing C-string length)
- * @note This function is noexcept and provides interoperability with C-style strings
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator>(const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-                      const Char* rhs) noexcept -> bool {
-    return lhs.compare(rhs) > 0;
-}
-
-/**
- * @brief Tests if a basic_small_string is lexicographically greater than a std::string_view.
- *
- * Performs lexicographical comparison using the compare() method.
- *
- * @param lhs Left-hand side basic_small_string
- * @param rhs Right-hand side std::string_view
- * @return true if lhs is lexicographically greater than rhs, false otherwise
- *
- * @complexity Linear in the length of the shorter string in the worst case
- * @note This function is noexcept and provides interoperability with std::string_view
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator>(const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-                      std::string_view rhs) noexcept -> bool {
-    return lhs.compare(rhs) > 0;
-}
-
-/**
- * @brief Tests if a std::string_view is lexicographically greater than a basic_small_string.
- *
- * Performs lexicographical comparison using the basic_small_string's compare() method.
- *
- * @param lhs Left-hand side std::string_view
- * @param rhs Right-hand side basic_small_string
- * @return true if lhs is lexicographically greater than rhs, false otherwise
- *
- * @complexity Linear in the length of the shorter string in the worst case
- * @note This function is noexcept and provides interoperability with std::string_view
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator>(
-  std::string_view lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return rhs.compare(lhs) < 0;
-}
-
-/**
- * @brief Tests if a basic_small_string is lexicographically less than or equal to a std::basic_string.
- *
- * Performs lexicographical comparison by negating the greater-than operator.
- *
- * @param lhs Left-hand side basic_small_string
- * @param rhs Right-hand side std::basic_string
- * @return true if lhs is lexicographically less than or equal to rhs, false otherwise
- *
- * @complexity Same as operator>: Linear in the length of the shorter string in the worst case
- * @note This function is noexcept, implemented as logical negation of operator>, and provides interoperability with
- * std::basic_string
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, class STDAllocator, bool NullTerminated,
-          float Growth>
-inline auto operator<=(const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-                       const std::basic_string<Char, Traits, STDAllocator>& rhs) noexcept -> bool {
-    return !(lhs > rhs);
-}
-
-/**
- * @brief Tests if a std::basic_string is lexicographically less than or equal to a basic_small_string.
- *
- * Performs lexicographical comparison by negating the greater-than operator.
- *
- * @param lhs Left-hand side std::basic_string
- * @param rhs Right-hand side basic_small_string
- * @return true if lhs is lexicographically less than or equal to rhs, false otherwise
- *
- * @complexity Same as operator>: Linear in the length of the shorter string in the worst case
- * @note This function is noexcept, implemented as logical negation of operator>, and provides interoperability with
- * std::basic_string
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, class STDAllocator, bool NullTerminated,
-          float Growth>
-inline auto operator<=(
-  const std::basic_string<Char, Traits, STDAllocator>& lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return !(lhs > rhs);
-}
-
-/**
- * @brief Tests if a basic_small_string is lexicographically less than or equal to a C-style string.
- *
- * Performs lexicographical comparison by negating the greater-than operator.
- *
- * @param lhs Left-hand side basic_small_string
- * @param rhs Right-hand side null-terminated string
- * @return true if lhs is lexicographically less than or equal to rhs, false otherwise
- *
- * @complexity Same as operator>: Linear in the length of the shorter string (requires computing C-string length)
- * @note This function is noexcept, implemented as logical negation of operator>, and provides interoperability with
- * C-style strings
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated>
-inline auto operator<=(const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated>& lhs,
-                       const Char* rhs) noexcept -> bool {
-    return !(lhs > rhs);
-}
-
-/**
- * @brief Tests if a C-style string is lexicographically less than or equal to a basic_small_string.
- *
- * Performs lexicographical comparison by negating the greater-than operator.
- *
- * @param lhs Left-hand side null-terminated string
- * @param rhs Right-hand side basic_small_string
- * @return true if lhs is lexicographically less than or equal to rhs, false otherwise
- *
- * @complexity Same as operator>: Linear in the length of the shorter string (requires computing C-string length)
- * @note This function is noexcept, implemented as logical negation of operator>, and provides interoperability with
- * C-style strings
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator<=(
-  const Char* lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return !(lhs > rhs);
-}
-
-/**
- * @brief Tests if a basic_small_string is lexicographically less than or equal to a std::string_view.
- *
- * Performs lexicographical comparison by negating the greater-than operator.
- *
- * @param lhs Left-hand side basic_small_string
- * @param rhs Right-hand side std::string_view
- * @return true if lhs is lexicographically less than or equal to rhs, false otherwise
- *
- * @complexity Same as operator>: Linear in the length of the shorter string in the worst case
- * @note This function is noexcept, implemented as logical negation of operator>, and provides interoperability with
- * std::string_view
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator<=(const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-                       std::string_view rhs) noexcept -> bool {
-    return !(lhs > rhs);
-}
-
-/**
- * @brief Tests if a std::string_view is lexicographically less than or equal to a basic_small_string.
- *
- * Performs lexicographical comparison by negating the greater-than operator.
- *
- * @param lhs Left-hand side std::string_view
- * @param rhs Right-hand side basic_small_string
- * @return true if lhs is lexicographically less than or equal to rhs, false otherwise
- *
- * @complexity Same as operator>: Linear in the length of the shorter string in the worst case
- * @note This function is noexcept, implemented as logical negation of operator>, and provides interoperability with
- * std::string_view
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator<=(
-  std::string_view lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return !(lhs > rhs);
-}
-
-/**
- * @brief Tests if a basic_small_string is lexicographically greater than or equal to a std::basic_string.
- *
- * Performs lexicographical comparison by negating the less-than operator.
- *
- * @param lhs Left-hand side basic_small_string
- * @param rhs Right-hand side std::basic_string
- * @return true if lhs is lexicographically greater than or equal to rhs, false otherwise
- *
- * @complexity Same as operator<: Linear in the length of the shorter string in the worst case
- * @note This function is noexcept, implemented as logical negation of operator<, and provides interoperability with
- * std::basic_string
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, class STDAllocator, bool NullTerminated,
-          float Growth>
-inline auto operator>=(const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-                       const std::basic_string<Char, Traits, STDAllocator>& rhs) noexcept -> bool {
-    return !(lhs < rhs);
-}
-
-/**
- * @brief Tests if a std::basic_string is lexicographically greater than or equal to a basic_small_string.
- *
- * Performs lexicographical comparison by negating the less-than operator.
- *
- * @param lhs Left-hand side std::basic_string
- * @param rhs Right-hand side basic_small_string
- * @return true if lhs is lexicographically greater than or equal to rhs, false otherwise
- *
- * @complexity Same as operator<: Linear in the length of the shorter string in the worst case
- * @note This function is noexcept, implemented as logical negation of operator<, and provides interoperability with
- * std::basic_string
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, class STDAllocator, bool NullTerminated,
-          float Growth>
-inline auto operator>=(
-  const std::basic_string<Char, Traits, STDAllocator>& lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return !(lhs < rhs);
-}
-
-/**
- * @brief Tests if a basic_small_string is lexicographically greater than or equal to a C-style string.
- *
- * Performs lexicographical comparison by negating the less-than operator.
- *
- * @param lhs Left-hand side basic_small_string
- * @param rhs Right-hand side null-terminated string
- * @return true if lhs is lexicographically greater than or equal to rhs, false otherwise
- *
- * @complexity Same as operator<: Linear in the length of the shorter string (requires computing C-string length)
- * @note This function is noexcept, implemented as logical negation of operator<, and provides interoperability with
- * C-style strings
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator>=(const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-                       const Char* rhs) noexcept -> bool {
-    return !(lhs < rhs);
-}
-
-/**
- * @brief Tests if a C-style string is lexicographically greater than or equal to a basic_small_string.
- *
- * Performs lexicographical comparison by negating the less-than operator.
- *
- * @param lhs Left-hand side null-terminated string
- * @param rhs Right-hand side basic_small_string
- * @return true if lhs is lexicographically greater than or equal to rhs, false otherwise
- *
- * @complexity Same as operator<: Linear in the length of the shorter string (requires computing C-string length)
- * @note This function is noexcept, implemented as logical negation of operator<, and provides interoperability with
- * C-style strings
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator>=(
-  const Char* lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return !(lhs < rhs);
-}
-
-/**
- * @brief Tests if a basic_small_string is lexicographically greater than or equal to a std::string_view.
- *
- * Performs lexicographical comparison by negating the less-than operator.
- *
- * @param lhs Left-hand side basic_small_string
- * @param rhs Right-hand side std::string_view
- * @return true if lhs is lexicographically greater than or equal to rhs, false otherwise
- *
- * @complexity Same as operator<: Linear in the length of the shorter string in the worst case
- * @note This function is noexcept, implemented as logical negation of operator<, and provides interoperability with
- * std::string_view
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator>=(const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& lhs,
-                       std::string_view rhs) noexcept -> bool {
-    return !(lhs < rhs);
-}
-
-/**
- * @brief Tests if a std::string_view is lexicographically greater than or equal to a basic_small_string.
- *
- * Performs lexicographical comparison by negating the less-than operator.
- *
- * @param lhs Left-hand side std::string_view
- * @param rhs Right-hand side basic_small_string
- * @return true if lhs is lexicographically greater than or equal to rhs, false otherwise
- *
- * @complexity Same as operator<: Linear in the length of the shorter string in the worst case
- * @note This function is noexcept, implemented as logical negation of operator<, and provides interoperability with
- * std::string_view
- */
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-inline auto operator>=(
-  std::string_view lhs,
-  const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& rhs) noexcept -> bool {
-    return !(lhs < rhs);
-}
-
+// 16-byte Pure-SSO small_string (14B NUL-terminated / 15B byte string inline)
 using small_string = basic_small_string<char>;
 using small_byte_string =
   basic_small_string<char, small_string_buffer, malloc_core, std::char_traits<char>, std::allocator<char>, false>;
 
-static_assert(sizeof(small_string) == 8, "small_string should be same as a pointer");
-static_assert(sizeof(small_byte_string) == 8, "small_byte_string should be same as a pointer");
+static_assert(sizeof(small_string) == 16, "small_string must be 16 bytes");
+static_assert(sizeof(small_byte_string) == 16, "small_byte_string must be 16 bytes");
 
-/**
- * @brief Converts a value to a small string using fmt::format.
- *
- * This function template provides a generic way to convert any formattable value
- * to a small string type using fmt::format functionality.
- *
- * @tparam String The target small string type to create
- * @tparam T The type of value to convert (must be formattable)
- * @param value The value to convert to string
- * @return A String object containing the formatted representation of value
- *
- * @complexity Linear in the formatted size of the value
- * @note Requires fmt::format support
- * @note Uses fmt::formatted_size for efficient memory allocation
- */
-#if SMALLSTRING_ENABLE_FMT
-template <typename String, typename T>
-auto to_small_string(T value) -> String {
-    auto size = fmt::formatted_size("{}", value);
-    auto formatted = String::create_uninitialized_string(size);
-    fmt::format_to(formatted.data(), "{}", value);
-    return formatted;
-}
-#endif  // SMALLSTRING_ENABLE_FMT
+// 8-byte compact tiny_string (6B NUL-terminated / 7B byte string inline)
+using tiny_string =
+  basic_small_string<char, tiny_string_buffer, tiny_malloc_core, std::char_traits<char>, std::allocator<char>, true>;
+using tiny_byte_string =
+  basic_small_string<char, tiny_string_buffer, tiny_malloc_core, std::char_traits<char>, std::allocator<char>, false>;
 
-/**
- * @brief Converts a C-style string to a small string.
- *
- * Creates a small string from a null-terminated C-style string.
- *
- * @tparam String The target small string type to create
- * @param value Null-terminated C-style string to convert
- * @return A String object containing a copy of the C-style string
- *
- * @complexity Linear in the length of the C-style string
- * @note The input string must be null-terminated
- */
+static_assert(sizeof(tiny_string) == 8, "tiny_string must be 8 bytes");
+static_assert(sizeof(tiny_byte_string) == 8, "tiny_byte_string must be 8 bytes");
+
 template <typename String>
 auto to_small_string(const char* value) -> String {
     return String{value};
 }
 
-/**
- * @brief Converts a std::string to a small string.
- *
- * Creates a small string from a std::string, copying its contents.
- *
- * @tparam String The target small string type to create
- * @param value The std::string to convert
- * @return A String object containing a copy of the std::string's contents
- *
- * @complexity Linear in the length of the std::string
- * @note Provides interoperability between std::string and small string types
- */
 template <typename String>
 auto to_small_string(const std::string& value) -> String {
     return String{value};
 }
 
-/**
- * @brief Converts a std::string_view to a small string.
- *
- * Creates a small string from a std::string_view, copying the viewed data.
- *
- * @tparam String The target small string type to create
- * @param view The std::string_view to convert
- * @return A String object containing a copy of the string_view's data
- *
- * @complexity Linear in the length of the string_view
- * @note Provides efficient conversion from string views to small strings
- * @note The resulting string owns its data independently of the original view
- */
 template <typename String>
 auto to_small_string(std::string_view view) -> String {
     return String{view};
@@ -5557,125 +3072,35 @@ auto to_small_string(std::string_view view) -> String {
 
 }  // namespace small
 
-// decl the formatter of small_string
-
-/**
- * @brief fmt::format specialization for basic_small_string
- * @note Enables use of basic_small_string with fmt::format, etc.
- * @note Inherits formatting behavior from std::string_view formatter
- * @note Provides zero-copy formatting by creating string_view from string data
- */
-#if SMALLSTRING_ENABLE_FMT
-template <typename Char,
-          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
-          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
-struct fmt::formatter<small::basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>>
-    : fmt::formatter<std::string_view>
-{
-    // Delegate to the string_view formatter, which parses and applies the format spec. A hand-rolled
-    // parse() that merely skips to '}' stores no state, so width, alignment, fill and precision are
-    // silently discarded -- fmt::format("{:>5}", small_string("foo")) would give "foo", not "  foo".
-    using fmt::formatter<std::string_view>::parse;
-
-    auto format(const small::basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated>& str,
-                fmt::format_context& ctx) const noexcept {
-        return fmt::formatter<std::string_view>::format({str.data(), str.size()}, ctx);
-    }
-};
-#endif  // SMALLSTRING_ENABLE_FMT
-
 namespace small::pmr {
+// 16-byte Pure-SSO + 8-byte PMR allocator = 24 bytes
 using small_string = basic_small_string<char, small_string_buffer, pmr_core, std::char_traits<char>,
                                         std::pmr::polymorphic_allocator<char>, true>;
 using small_byte_string = basic_small_string<char, small_string_buffer, pmr_core, std::char_traits<char>,
                                              std::pmr::polymorphic_allocator<char>, false>;
 
-static_assert(sizeof(small_string) == 16, "small_string should be same as a pointer");
+static_assert(sizeof(small_string) == 24, "pmr::small_string must be 24 bytes");
+static_assert(sizeof(small_byte_string) == 24, "pmr::small_byte_string must be 24 bytes");
 
-/**
- * @brief Converts a value to a PMR small string using fmt::format.
- *
- * This function template provides a generic way to convert any formattable value
- * to a PMR-based small string type using fmt::format functionality and
- * a custom polymorphic allocator.
- *
- * @tparam String The target PMR small string type to create
- * @tparam T The type of value to convert (must be formattable)
- * @param value The value to convert to string
- * @param allocator The polymorphic allocator to use for memory allocation
- * @return A String object containing the formatted representation of value
- *
- * @complexity Linear in the formatted size of the value
- * @note Requires fmt::format support and C++17 PMR
- * @note Uses fmt::formatted_size for efficient memory allocation
- * @note Memory is allocated using the provided polymorphic allocator
- */
-#if SMALLSTRING_ENABLE_FMT
-template <typename String, typename T>
-auto to_small_string(T value, std::pmr::polymorphic_allocator<char> allocator) -> String {
-    auto size = fmt::formatted_size("{}", value);
-    auto formatted = String::create_uninitialized_string(size, allocator);
-    fmt::format_to(formatted.data(), "{}", value);
-    return formatted;
-}
-#endif  // SMALLSTRING_ENABLE_FMT
+// 8-byte compact tiny_string + 8-byte PMR allocator = 16 bytes
+using tiny_string = basic_small_string<char, tiny_string_buffer, tiny_pmr_core, std::char_traits<char>,
+                                       std::pmr::polymorphic_allocator<char>, true>;
+using tiny_byte_string = basic_small_string<char, tiny_string_buffer, tiny_pmr_core, std::char_traits<char>,
+                                            std::pmr::polymorphic_allocator<char>, false>;
 
-/**
- * @brief Converts a C-style string to a PMR small string.
- *
- * Creates a PMR-based small string from a null-terminated C-style string
- * using the specified polymorphic allocator.
- *
- * @tparam String The target PMR small string type to create
- * @param value Null-terminated C-style string to convert
- * @param allocator The polymorphic allocator to use for memory allocation
- * @return A String object containing a copy of the C-style string
- *
- * @complexity Linear in the length of the C-style string
- * @note The input string must be null-terminated
- * @note Memory is allocated using the provided polymorphic allocator
- */
+static_assert(sizeof(tiny_string) == 16, "pmr::tiny_string must be 16 bytes");
+static_assert(sizeof(tiny_byte_string) == 16, "pmr::tiny_byte_string must be 16 bytes");
+
 template <typename String>
 auto to_small_string(const char* value, std::pmr::polymorphic_allocator<char> allocator) -> String {
     return String{value, static_cast<typename String::size_type>(std::strlen(value)), allocator};
 }
 
-/**
- * @brief Converts a std::string to a PMR small string.
- *
- * Creates a PMR-based small string from a std::string using the specified
- * polymorphic allocator, copying the string's contents.
- *
- * @tparam String The target PMR small string type to create
- * @param value The std::string to convert
- * @param allocator The polymorphic allocator to use for memory allocation
- * @return A String object containing a copy of the std::string's contents
- *
- * @complexity Linear in the length of the std::string
- * @note Provides interoperability between std::string and PMR small string types
- * @note Memory is allocated using the provided polymorphic allocator
- */
 template <typename String>
 auto to_small_string(const std::string& value, std::pmr::polymorphic_allocator<char> allocator) -> String {
     return String{value, allocator};
 }
 
-/**
- * @brief Converts a std::string_view to a PMR small string.
- *
- * Creates a PMR-based small string from a std::string_view using the specified
- * polymorphic allocator, copying the viewed data.
- *
- * @tparam String The target PMR small string type to create
- * @param view The std::string_view to convert
- * @param allocator The polymorphic allocator to use for memory allocation
- * @return A String object containing a copy of the string_view's data
- *
- * @complexity Linear in the length of the string_view
- * @note Provides efficient conversion from string views to PMR small strings
- * @note The resulting string owns its data independently of the original view
- * @note Memory is allocated using the provided polymorphic allocator
- */
 template <typename String>
 auto to_small_string(std::string_view view, std::pmr::polymorphic_allocator<char> allocator) -> String {
     return String{view, allocator};
@@ -5685,17 +3110,8 @@ auto to_small_string(std::string_view view, std::pmr::polymorphic_allocator<char
 
 namespace small {
 
-/**
- * @brief Transparent hash functor for heterogeneous lookup in unordered containers
- * @note Enables lookup with string_view without constructing small_string
- * @note Use with std::unordered_map<small_string, V, transparent_string_hash, transparent_string_equal>
- * @example
- *   std::unordered_map<small_string, int, small::transparent_string_hash, small::transparent_string_equal> map;
- *   map["key"] = 1;
- *   auto it = map.find(std::string_view("key"));  // No small_string construction
- */
 struct transparent_string_hash {
-    using is_transparent = void;  ///< Enable heterogeneous lookup
+    using is_transparent = void;
 
     [[nodiscard]] auto operator()(std::string_view sv) const noexcept -> std::size_t {
         return std::hash<std::string_view>{}(sv);
@@ -5715,39 +3131,64 @@ struct transparent_string_hash {
     [[nodiscard]] auto operator()(
       const basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>& str) const noexcept
       -> std::size_t {
-        return std::hash<std::string_view>{}(str);
+        return std::hash<std::string_view>{}(str.view());
     }
 };
 
-/**
- * @brief Transparent equality functor for heterogeneous lookup in unordered containers
- * @note Enables equality comparison between small_string and string_view
- * @note Use with std::unordered_map<small_string, V, transparent_string_hash, transparent_string_equal>
- */
-struct transparent_string_equal {
-    using is_transparent = void;  ///< Enable heterogeneous lookup
+namespace detail {
+
+template <typename T>
+inline constexpr bool is_content_string_v = false;
+
+template <typename Char, typename Traits, typename Alloc>
+inline constexpr bool is_content_string_v<std::basic_string<Char, Traits, Alloc> > = true;
+
+template <typename Char, typename Traits>
+inline constexpr bool is_content_string_v<std::basic_string_view<Char, Traits> > = true;
+
+template <typename Char,
+          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
+          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
+inline constexpr bool
+  is_content_string_v<basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth> > = true;
+
+template <typename T>
+concept content_string_like =
+  is_content_string_v<std::remove_cvref_t<T> > || requires { typename std::remove_cvref_t<T>::is_content_string_tag; };
+
+}  // namespace detail
+
+struct transparent_string_equal
+{
+    using is_transparent = void;
 
     template <typename T1, typename T2>
-    [[nodiscard]] auto operator()(const T1& lhs, const T2& rhs) const noexcept -> bool {
-        return std::string_view(lhs) == std::string_view(rhs);
+    [[nodiscard, gnu::always_inline]] auto operator()(const T1& lhs, const T2& rhs) const noexcept -> bool {
+        if constexpr ((detail::content_string_like<T1> || detail::content_string_like<T2>) && requires {
+                          lhs == rhs;
+                          requires std::is_convertible_v<decltype(lhs == rhs), bool>;
+                      }) {
+            return lhs == rhs;
+        } else {
+            return std::string_view(lhs) == std::string_view(rhs);
+        }
     }
 };
 
-/**
- * @brief Transparent less-than functor for heterogeneous lookup in ordered containers
- * @note Enables lookup with string_view without constructing small_string
- * @note Use with std::map<small_string, V, transparent_string_less>
- * @example
- *   std::map<small_string, int, small::transparent_string_less> map;
- *   map["key"] = 1;
- *   auto it = map.find(std::string_view("key"));  // No small_string construction
- */
-struct transparent_string_less {
-    using is_transparent = void;  ///< Enable heterogeneous lookup
+struct transparent_string_less
+{
+    using is_transparent = void;
 
     template <typename T1, typename T2>
-    [[nodiscard]] auto operator()(const T1& lhs, const T2& rhs) const noexcept -> bool {
-        return std::string_view(lhs) < std::string_view(rhs);
+    [[nodiscard, gnu::always_inline]] auto operator()(const T1& lhs, const T2& rhs) const noexcept -> bool {
+        if constexpr ((detail::content_string_like<T1> || detail::content_string_like<T2>) && requires {
+                          lhs < rhs;
+                          requires std::is_convertible_v<decltype(lhs < rhs), bool>;
+                      }) {
+            return lhs < rhs;
+        } else {
+            return std::string_view(lhs) < std::string_view(rhs);
+        }
     }
 };
 
@@ -5755,27 +3196,23 @@ struct transparent_string_less {
 
 namespace std {
 
-/**
- * @brief std::hash specialization for basic_small_string
- * @note Enables use of basic_small_string as key in std::unordered_map, std::unordered_set
- * @note Uses same hash algorithm as std::string_view for consistency
- * @note Provides efficient hashing by avoiding string copying
- */
 template <typename Char,
           template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
           template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
 struct hash<small::basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>>
 {
-    /// Type aliases for hash functor compatibility
-    using argument_type =
-      small::basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>;  ///< Input string type
-    using result_type = std::size_t;                                                             ///< Hash result type
+    using argument_type = small::basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth>;
+    using result_type = std::size_t;
 
     auto operator()(const argument_type& str) const noexcept -> result_type {
-        return std::hash<std::basic_string_view<Char, Traits>>{}(str);
+        return std::hash<std::basic_string_view<Char, Traits>>{}(str.view());
     }
 };
 
 }  // namespace std
+
+#if SMALLSTRING_ENABLE_FMT && !defined(SMALLSTRING_MODULE_INTERFACE)
+#include "smallstring_fmt.hpp"
+#endif
 
 #endif  // owned by module smallstring

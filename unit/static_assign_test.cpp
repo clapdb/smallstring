@@ -122,23 +122,19 @@ TEST_CASE("smallstring CoreType constants tests") {
         // Test that the constants match the enum values
         CHECK(small::kIsInternal == static_cast<uint8_t>(small::CoreType::Internal));
         CHECK(small::kIsShort == static_cast<uint8_t>(small::CoreType::Short));
-        CHECK(small::kIsMedian == static_cast<uint8_t>(small::CoreType::Median));
         CHECK(small::kIsLong == static_cast<uint8_t>(small::CoreType::Long));
     }
 
     SUBCASE("CoreType constants are distinct") {
         // Verify all constants have different values
-        std::set<uint8_t> values = {small::kIsInternal, small::kIsShort, small::kIsMedian, small::kIsLong};
-        CHECK(values.size() == 4);  // All values should be unique
+        std::set<uint8_t> values = {small::kIsInternal, small::kIsShort, small::kIsLong};
+        CHECK(values.size() == 3);  // All values should be unique
     }
 
     SUBCASE("CoreType constants can be used in comparisons") {
-        // Test that we can use these constants for type checking
-        // (This is somewhat artificial since the constants are mainly for internal use)
         uint8_t test_value = small::kIsInternal;
         CHECK(test_value == small::kIsInternal);
         CHECK(test_value != small::kIsShort);
-        CHECK(test_value != small::kIsMedian);
         CHECK(test_value != small::kIsLong);
     }
 }

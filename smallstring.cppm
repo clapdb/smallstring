@@ -39,16 +39,12 @@ module;
 // declarations onward in its own BMI.
 #include <sys/types.h>
 
-// fmt is textual, here and everywhere else in smallstring -- the header we are about to read
-// specialises fmt::formatter, and it is the one heavy header that has to stay in this fragment. The
-// note at the top of include/smallstring.hpp explains why it is never an `import fmt;`, and asserts
-// the FMT_ATTACH_TO_GLOBAL_MODULE that lets a textual read here meet an imported fmt elsewhere.
-#if !defined(SMALLSTRING_ENABLE_FMT) || SMALLSTRING_ENABLE_FMT
-#include <fmt/format.h>
-#endif
-
+// {fmt} integration lives in smallstring_fmt.hpp so the C++23 module BMI stays free of <fmt/format.h>.
 #if defined(SMALLSTRING_USE_SAFECPP) || defined(RE2_USE_SAFECPP)
-#include "safecpp_smallstring.hpp"
+#include "safecpp/byte_span.h"
+#include "safecpp/checked_arithmetic.h"
+#include "safecpp/integer_types.h"
+#include "safecpp/trap.h"
 #endif
 
 export module smallstring;
@@ -57,6 +53,8 @@ import std.compat;
 
 #define SMALLSTRING_MODULE_INTERFACE 1
 export {
+#include "safecpp_smallstring.hpp"
 #include "smallstring.hpp"
+#include "umbra_string.hpp"
 }
 #undef SMALLSTRING_MODULE_INTERFACE

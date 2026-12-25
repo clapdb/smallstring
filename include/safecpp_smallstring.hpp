@@ -18,12 +18,15 @@
 
 #pragma once
 
+#ifndef SMALLSTRING_MODULE_INTERFACE
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <new>
 #include <stdexcept>
+#endif
 
 #if !defined(SMALLSTRING_USE_SAFECPP) && defined(RE2_USE_SAFECPP)
 #define SMALLSTRING_USE_SAFECPP 1
@@ -160,11 +163,13 @@ namespace small::safe {
 #endif
 
 #if defined(__cpp_exceptions)
+#define SMALLSTRING_THROW_BAD_ALLOC() throw std::bad_alloc()
 #define SMALLSTRING_THROW_OUT_OF_RANGE(msg) throw std::out_of_range(msg)
 #define SMALLSTRING_THROW_LENGTH_ERROR(msg) throw std::length_error(msg)
 #define SMALLSTRING_THROW_LOGIC_ERROR(msg) throw std::logic_error(msg)
 #define SMALLSTRING_THROW_INVALID_ARGUMENT(msg) throw std::invalid_argument(msg)
 #else
+#define SMALLSTRING_THROW_BAD_ALLOC() ::small::safe::trap()
 #define SMALLSTRING_THROW_OUT_OF_RANGE(msg) ::small::safe::trap()
 #define SMALLSTRING_THROW_LENGTH_ERROR(msg) ::small::safe::trap()
 #define SMALLSTRING_THROW_LOGIC_ERROR(msg) ::small::safe::trap()

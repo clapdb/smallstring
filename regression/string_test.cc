@@ -29,7 +29,18 @@ using RandomT = std::mt19937;
 static RandomT rng(seed);
 static const size_t maxString = 100;
 static const bool avoidAliasing = true;
-using string = small_string;
+#ifdef TEST_TINY_STRING
+using reg_string = tiny_string;
+using reg_byte_string = tiny_byte_string;
+using reg_pmr_string = pmr::tiny_string;
+using reg_pmr_byte_string = pmr::tiny_byte_string;
+#else
+using reg_string = small_string;
+using reg_byte_string = small_byte_string;
+using reg_pmr_string = pmr::small_string;
+using reg_pmr_byte_string = pmr::small_byte_string;
+#endif
+using string = reg_string;
 
 // Specialization for smallstring size_type (uint32_t) when called with int literal
 inline auto random(int low, std::uint32_t up) -> std::uint32_t {
@@ -1962,8 +1973,8 @@ void arena_clause11_21_4_8_9_a(String& test) {
 TEST_CASE("string::testAllClauses") {
     std::cout << "Starting with seed: " << seed << std::endl;
     std::string r;
-    small_string c;
-    pmr::small_string a{std::pmr::get_default_resource()};
+    reg_string c;
+    reg_pmr_string a{std::pmr::get_default_resource()};
 
     uint count = 0;
 
@@ -2695,16 +2706,26 @@ TEST_CASE("arena_string::cross_cpu_check") {
 */
 
 TEST_CASE("string::small_string") {
-    basic_small_string<char> str1("123456");
+    small_string str1("12345678901234");
     CHECK_EQ((char*)&str1, str1.c_str());
 
-    basic_small_string<char> str("1234567890");
+    small_string str("123456789012345");
     CHECK_NE(str.c_str(), (char*)&str);
 
     const char* input = "1234567890";
-    basic_small_string<char> str2(input, 0);
+    small_string str2(input, 0);
     CHECK_EQ(str2.size(), 0);
-    CHECK_EQ(str2.capacity(), 6);
+    CHECK_EQ(str2.capacity(), 14);
+
+    tiny_string t1("123456");
+    CHECK_EQ((char*)&t1, t1.c_str());
+
+    tiny_string t2("1234567890");
+    CHECK_NE(t2.c_str(), (char*)&t2);
+
+    tiny_string t3(input, 0);
+    CHECK_EQ(t3.size(), 0);
+    CHECK_EQ(t3.capacity(), 6);
 }
 
 // TEST_CASE("small_string::calculate_the_buffer_size") {
@@ -2718,15 +2739,14 @@ TEST_CASE("string::small_string") {
 //     // CHECK_EQ(new_buffer_size_and_type_2.buffer_size, 16);
 //     // CHECK_EQ(new_buffer_size_and_type_2.core_type, CoreType::Internal);
 // }
-TEST_CASE("small_string::core_type") {
-    using smstring = basic_small_string<char>;
-    smstring str1_empty;
+TEST_CASE("tiny_string::core_type") {
+    tiny_string str1_empty;
     CHECK_EQ(str1_empty.get_core_type(), 0);
 
-    smstring str1_short("12345678");
+    tiny_string str1_short("12345678");
     CHECK_EQ(str1_short.get_core_type(), 1);
 
-    smstring str1_median(
+    tiny_string str1_median(
       "12345678901234567890123456789012345678901234567890123456789012345678901234567890,"
       "12345678901234567890123456789012345678901234567890123456789012345678901234567890,"
       "12345678901234567890123456789012345678901234567890123456789012345678901234567890,"
@@ -2734,21 +2754,31 @@ TEST_CASE("small_string::core_type") {
     CHECK_EQ(str1_median.get_core_type(), 2);
 }
 
-TEST_CASE("small_string::capacity") {
-    using smstring = basic_small_string<char>;
-    smstring str1_empty;
+TEST_CASE("small_string::core_type") {
+    small_string str1_empty;
+    CHECK_EQ(str1_empty.get_core_type(), 0);
+
+    small_string str1_inline("12345678901234");
+    CHECK_EQ(str1_inline.get_core_type(), 0);
+
+    small_string str1_ext("123456789012345");
+    CHECK_EQ(str1_ext.get_core_type(), 1);
+}
+
+TEST_CASE("tiny_string::capacity") {
+    tiny_string str1_empty;
     CHECK_EQ(str1_empty.capacity(), 6);
 
-    smstring str1_short("123456");
+    tiny_string str1_short("123456");
     CHECK_EQ(str1_short.capacity(), 6);
 
-    smstring str1_external("1234567890");
+    tiny_string str1_external("1234567890");
     CHECK_EQ(str1_external.capacity(), 15);
 
-    smstring str1_long("12345678901234567");
+    tiny_string str1_long("12345678901234567");
     CHECK_EQ(str1_long.capacity(), 23);
 
-    smstring str1_long1("123456789012345678901234567890");
+    tiny_string str1_long1("123456789012345678901234567890");
     CHECK_EQ(str1_long1.capacity(), 31);
     str1_long1.append("12");
     CHECK_EQ(str1_long1.capacity(), 55);
@@ -2757,7 +2787,7 @@ TEST_CASE("small_string::capacity") {
     // will be grow by 1.5
     CHECK_EQ(str1_long1.capacity(), 183);
 
-    smstring long2;
+    tiny_string long2;
     for (int i = 0; i < 1000; ++i) {
         long2.push_back('x');
     }
@@ -2784,6 +2814,35 @@ TEST_CASE("small_string::capacity") {
 
     CHECK_EQ(long2.capacity(), 5671);
     CHECK_EQ(long2.size(), 4100);
+}
+
+TEST_CASE("small_string::capacity") {
+    small_string s_empty;
+    CHECK_EQ(s_empty.capacity(), 14);
+
+    small_string s_inline("12345678901234");
+    CHECK_EQ(s_inline.capacity(), 14);
+
+    small_string s_ext("123456789012345");
+    CHECK_EQ(s_ext.capacity(), 15);
+
+    small_string s_long("12345678901234567");
+    CHECK_EQ(s_long.capacity(), 23);
+
+    small_string long2;
+    for (int i = 0; i < 4000; ++i) {
+        long2.push_back('x');
+        CHECK(long2.capacity() >= long2.size());
+    }
+    CHECK_EQ(long2.size(), 4000);
+    CHECK(long2.capacity() >= 4000);
+    CHECK(long2.capacity() < 8000);
+
+    for (int i = 0; i < 100; ++i) {
+        long2.push_back('b');
+    }
+    CHECK_EQ(long2.size(), 4100);
+    CHECK(long2.capacity() >= 4100);
 }
 
 TEST_CASE("small_string::substr") {
@@ -3293,11 +3352,11 @@ TEST_CASE("pmr::small_byte_string::cmp") {
 TEST_CASE("small_string::testAllClauses") {
     std::cout << "Starting small_string tests with seed: " << seed << std::endl;
     std::string r;
-    small_string c;
+    reg_string c;
 
     uint count = 0;
 
-    auto l = [&](const char* const clause, void (*f_string)(std::string&), void (*f_fbstring)(small_string&)) {
+    auto l = [&](const char* const clause, void (*f_string)(std::string&), void (*f_fbstring)(reg_string&)) {
         do {
             // NOLINTNEXTLINE
             if (true) {
@@ -3315,7 +3374,7 @@ TEST_CASE("small_string::testAllClauses") {
         } while (++count % 100 != 0);
     };
 
-#define TEST_CLAUSE_SMALL(x) l(#x, clause11_##x<std::string>, clause11_##x<small_string>);
+#define TEST_CLAUSE_SMALL(x) l(#x, clause11_##x<std::string>, clause11_##x<reg_string>);
 
     TEST_CLAUSE_SMALL(21_4_2_a);
     TEST_CLAUSE_SMALL(21_4_2_b);
@@ -3430,7 +3489,7 @@ TEST_CASE("pmr_small_string::test_allocator") {
 }
 
 TEST_CASE("pmr_small_string::testAllClauses") {
-    using pmr_small_string = pmr::small_string;
+    using pmr_small_string = reg_pmr_string;
     std::cout << "Starting pmr_small_string tests with seed: " << seed << std::endl;
     // Arena arena(Arena::Options::GetDefaultOptions());
     std::byte buffer[1024 * 64];
@@ -3555,11 +3614,11 @@ TEST_CASE("pmr_small_string::testAllClauses") {
 TEST_CASE("small_string_not_null_terminated::testAllClauses") {
     std::cout << "Starting small_byte_string tests with seed: " << seed << std::endl;
     std::string r;
-    small_byte_string c;
+    reg_byte_string c;
 
     uint count = 0;
 
-    auto l = [&](const char* const clause, void (*f_string)(std::string&), void (*f_fbstring)(small_byte_string&)) {
+    auto l = [&](const char* const clause, void (*f_string)(std::string&), void (*f_fbstring)(reg_byte_string&)) {
         do {
             // NOLINTNEXTLINE
             if (true) {
@@ -3577,7 +3636,7 @@ TEST_CASE("small_string_not_null_terminated::testAllClauses") {
         } while (++count % 100 != 0);
     };
 
-#define TEST_CLAUSE_SMALL_BYTE_STRING(x) l(#x, clause11_##x<std::string>, clause11_##x<small_byte_string>);
+#define TEST_CLAUSE_SMALL_BYTE_STRING(x) l(#x, clause11_##x<std::string>, clause11_##x<reg_byte_string>);
 
     TEST_CLAUSE_SMALL_BYTE_STRING(21_4_2_a);
     TEST_CLAUSE_SMALL_BYTE_STRING(21_4_2_b);
@@ -3669,7 +3728,7 @@ TEST_CASE("small_string_not_null_terminated::testAllClauses") {
 }
 
 TEST_CASE("pmr_small_string::testAllClauses") {
-    using pmr_small_byte_string = pmr::small_byte_string;
+    using pmr_small_byte_string = reg_pmr_byte_string;
     std::cout << "Starting pmr_small_byte_string tests with seed: " << seed << std::endl;
     std::byte buffer[1024 * 64];
     std::pmr::monotonic_buffer_resource pool{buffer, sizeof(buffer)};

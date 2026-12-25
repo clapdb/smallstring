@@ -246,7 +246,8 @@ template <typename To, typename From>
 }
 
 #if defined(SMALLSTRING_USE_SAFECPP)
-template <std::uint32_t Begin, std::uint64_t End>
+template <std::uint32_t Begin,
+          std::uint64_t End = std::uint64_t{std::numeric_limits<std::uint32_t>::max()} + 1ULL>
 using range_u32 = safecpp::range_u32<Begin, End>;
 
 [[nodiscard, gnu::always_inline]] constexpr auto range_from_u32(std::uint32_t v) noexcept
@@ -335,6 +336,12 @@ template <std::uint32_t B1, std::uint64_t E1, std::uint32_t B2, std::uint64_t E2
     return {a.value() - b.value()};
 }
 
+template <std::uint32_t B, std::uint64_t E>
+[[nodiscard, gnu::always_inline]] constexpr auto operator<=(
+    range_i64_val a, range_u32<B, E> b) noexcept -> bool {
+    return a.v <= b.value();
+}
+
 [[nodiscard, gnu::always_inline]] constexpr auto range_from_u32(std::uint32_t v) noexcept -> range_u32<0> {
     return range_u32<0>(v);
 }
@@ -349,6 +356,23 @@ template <std::uint32_t Mask>
     return out;
 }
 #endif
+
+// Range-proven non-negative subtraction: returns true and writes (total - offset)
+// when offset <= total, using range_u32 arithmetic with zero checked_sub/trap.
+[[nodiscard, gnu::always_inline]] constexpr auto try_bounded_sub(
+    std::uint32_t total, std::size_t offset, std::uint32_t* out) noexcept -> bool {
+    range_u32<0> off_r;
+    if (!off_r.try_set(offset)) {
+        return false;
+    }
+    const auto diff = range_from_u32(total) - off_r;
+    range_u32<0> rem_r;
+    if (!rem_r.try_set(diff.value())) {
+        return false;
+    }
+    *out = rem_r.template to<std::uint32_t>();
+    return true;
+}
 
 template <typename Range, typename T>
 [[gnu::always_inline]] constexpr void set_range_u32_at_most_or_trap(

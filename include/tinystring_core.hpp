@@ -1176,6 +1176,10 @@ class tiny_string_buffer
     [[nodiscard, gnu::always_inline]] auto is_inline() const noexcept -> bool { return _core.is_inline(); }
     [[nodiscard, gnu::always_inline]] auto is_external() const noexcept -> bool { return _core.is_external(); }
 
+    [[nodiscard, gnu::always_inline]] auto has_spare_capacity(size_type add) const noexcept -> bool {
+        return _core.idle_capacity() >= add;
+    }
+
     [[nodiscard, gnu::always_inline]] auto idle_capacity() const noexcept -> size_type { return _core.idle_capacity(); }
 
     [[nodiscard]] auto get_capacity_and_size() const noexcept -> capacity_and_size<size_type> {

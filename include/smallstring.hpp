@@ -143,11 +143,10 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     constexpr basic_small_string(const basic_small_string& other, size_t pos, size_t count,
                                  const Allocator& allocator = Allocator())
         : buffer_type(allocator) {
-        const auto other_size = other.size();
-        if (pos > other_size) [[unlikely]] {
+        size_type remaining = 0;
+        if (!safe::try_bounded_sub(other.length(), pos, &remaining)) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("substr: pos is out of range");
         }
-        const size_t remaining = safe::checked_sub_or_trap(other_size, pos);
         buffer_type::init_from_bytes(other.data() + pos, detail::min_val<size_t>(count, remaining));
     }
 
@@ -270,19 +269,18 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     }
 
     auto assign(const basic_small_string& str, size_t pos, size_t count = npos) -> basic_small_string& {
-        const auto other_size = str.size();
-        if (pos > other_size) [[unlikely]] {
+        size_type remaining = 0;
+        if (!safe::try_bounded_sub(str.length(), pos, &remaining)) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("assign: input pos is out of range");
         }
-        const size_t remaining = safe::checked_sub_or_trap(other_size, pos);
+        const size_type copy_len = safe::narrow_or_trap<size_type>(detail::min_val<size_t>(count, remaining));
         if (this == &str) [[unlikely]] {
-            count = detail::min_val<size_t>(count, remaining);
             auto* buffer = buffer_type::get_buffer();
-            std::memmove(buffer, buffer + pos, count);
-            buffer_type::set_size(safe::narrow_or_trap<size_type>(count));
+            std::memmove(buffer, buffer + pos, copy_len);
+            buffer_type::set_size(copy_len);
             return *this;
         }
-        return assign(str.data() + pos, detail::min_val<size_t>(count, remaining));
+        return assign(str.data() + pos, copy_len);
     }
 
     auto assign(basic_small_string&& gone) noexcept -> basic_small_string& {
@@ -349,10 +347,11 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         requires(std::is_convertible_v<const StringViewLike&, const Char*> &&
                  !std::is_convertible_v<const StringViewLike&, view_type>)
     auto assign(const StringViewLike& s, size_t pos, size_t n = npos) -> basic_small_string& {
-        if (pos > s.size()) [[unlikely]] {
+        size_t remaining = 0;
+        if (!safe::checked_sub_size(s.size(), pos, &remaining)) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("assign: input pos is out of range");
         }
-        return assign(s + pos, detail::min_val<size_t>(n, safe::checked_sub_or_trap(s.size(), pos)));
+        return assign(s + pos, detail::min_val<size_t>(n, remaining));
     }
 
     // --- Element access ---
@@ -396,15 +395,19 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     }
 
     [[nodiscard]] constexpr auto back() noexcept -> reference {
-        const auto sz = buffer_type::size();
-        SMALLSTRING_CHECK(sz > 0);
-        return buffer_type::get_buffer()[safe::checked_sub_u32_or_trap(sz, 1U)];
+        auto idx = safe::range_from_u32(buffer_type::size());
+        if (!idx.try_decrement()) [[unlikely]] {
+            safe::trap();
+        }
+        return buffer_type::get_buffer()[idx.template to<size_type>()];
     }
 
     [[nodiscard]] constexpr auto back() const noexcept -> const_reference {
-        const auto sz = buffer_type::size();
-        SMALLSTRING_CHECK(sz > 0);
-        return buffer_type::get_buffer()[safe::checked_sub_u32_or_trap(sz, 1U)];
+        auto idx = safe::range_from_u32(buffer_type::size());
+        if (!idx.try_decrement()) [[unlikely]] {
+            safe::trap();
+        }
+        return buffer_type::get_buffer()[idx.template to<size_type>()];
     }
 
     template <bool U = NullTerminated, typename = std::enable_if_t<U, std::true_type>>
@@ -469,17 +472,17 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         if (count == 0) [[unlikely]] {
             return *this;
         }
-        if (index > size()) [[unlikely]] {
+        size_type tail = 0;
+        if (!safe::try_bounded_sub(length(), index, &tail)) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("index is out of range");
         }
         Assert(count <= std::numeric_limits<size_type>::max(),
                "insert: count should be less than the max value of size_type");
         const auto size_type_count = safe::narrow_or_trap<size_type>(count);
         buffer_type::allocate_more(size_type_count);
-        const auto old_size = size();
         auto* buffer = buffer_type::get_buffer();
-        if (index < old_size) [[likely]] {
-            std::memmove(buffer + index + count, buffer + index, safe::checked_sub_or_trap(old_size, index));
+        if (tail > 0) [[likely]] {
+            std::memmove(buffer + index + count, buffer + index, tail);
         }
         std::memset(buffer + index, ch, count);
         buffer_type::increase_size(size_type_count);
@@ -494,8 +497,9 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         if (count == 0) [[unlikely]] {
             return *this;
         }
-        const auto old_size = size();
-        if (index > old_size) [[unlikely]] {
+        const auto old_size = length();
+        size_type tail = 0;
+        if (!safe::try_bounded_sub(old_size, index, &tail)) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("index is out of range");
         }
         const auto buffer_address = reinterpret_cast<std::uintptr_t>(buffer_type::get_buffer());
@@ -510,8 +514,8 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         const auto size_type_count = safe::narrow_or_trap<size_type>(count);
         buffer_type::allocate_more(size_type_count);
         auto* buffer = buffer_type::get_buffer();
-        if (index < old_size) [[likely]] {
-            std::memmove(buffer + index + count, buffer + index, safe::checked_sub_or_trap(old_size, index));
+        if (tail > 0) [[likely]] {
+            std::memmove(buffer + index + count, buffer + index, tail);
         }
         std::memcpy(buffer + index, str, count);
         buffer_type::increase_size(size_type_count);
@@ -578,22 +582,26 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     }
 
     auto erase(size_t index = 0, size_t count = npos) -> basic_small_string& {
-        const auto old_size = this->size();
-        if (index > old_size) [[unlikely]] {
+        const auto old_size = length();
+        size_type tail = 0;
+        if (!safe::try_bounded_sub(old_size, index, &tail)) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("erase: index is out of range");
         }
-        const size_t tail = safe::checked_sub_or_trap(old_size, index);
-        const size_t real_count = detail::min_val(count, tail);
+        const size_type real_count = safe::narrow_or_trap<size_type>(detail::min_val<size_t>(count, tail));
         if (real_count == 0) [[unlikely]] {
             return *this;
         }
-        const size_t new_size = safe::checked_sub_or_trap(old_size, real_count);
-        const size_t right_size = safe::checked_sub_or_trap(tail, real_count);
+        size_type new_size = 0;
+        size_type right_size = 0;
+        if (!safe::try_bounded_sub(old_size, real_count, &new_size) ||
+            !safe::try_bounded_sub(tail, real_count, &right_size)) [[unlikely]] {
+            safe::trap();
+        }
         Char* buffer_ptr = buffer_type::get_buffer();
         if (right_size > 0) {
             std::memmove(buffer_ptr + index, buffer_ptr + index + real_count, right_size);
         }
-        buffer_type::set_size(safe::narrow_or_trap<size_type>(new_size));
+        buffer_type::set_size(new_size);
         return *this;
     }
 
@@ -640,14 +648,14 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     }
 
     constexpr auto append(const basic_small_string& other, size_t pos, size_t count = npos) -> basic_small_string& {
-        if (pos > other.size()) [[unlikely]] {
+        size_type remaining = 0;
+        if (!safe::try_bounded_sub(other.length(), pos, &remaining)) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("append: pos is out of range");
         }
         if (count == 0) [[unlikely]] {
             return *this;
         }
-        count = detail::min_val(count, safe::checked_sub_or_trap(other.size(), pos));
-        return append(other.data() + pos, count);
+        return append(other.data() + pos, detail::min_val<size_t>(count, remaining));
     }
 
     constexpr auto append(const Char* s, size_t count) -> basic_small_string& {
@@ -655,7 +663,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
             return *this;
         }
         const auto size_type_count = safe::narrow_or_trap<size_type>(count);
-        if (count > buffer_type::idle_capacity()) {
+        if (!buffer_type::has_spare_capacity(size_type_count)) {
             const auto old_size = buffer_type::size();
             const auto buffer_address = reinterpret_cast<std::uintptr_t>(buffer_type::get_buffer());
             const auto source_address = reinterpret_cast<std::uintptr_t>(s);
@@ -706,11 +714,11 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         requires(std::is_convertible_v<const StringViewLike&, view_type> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     constexpr auto append(const StringViewLike& s, size_t pos, size_t count = npos) -> basic_small_string& {
-        if (pos > s.size()) [[unlikely]] {
+        size_t remaining = 0;
+        if (!safe::checked_sub_size(s.size(), pos, &remaining)) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("append: pos is out of range");
         }
-        count = detail::min_val(count, safe::checked_sub_or_trap(s.size(), pos));
-        return append(s.data() + pos, count);
+        return append(s.data() + pos, detail::min_val(count, remaining));
     }
 
     auto operator+=(const basic_small_string& other) -> basic_small_string& { return append(other); }
@@ -732,7 +740,8 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
 
     auto replace(size_t pos, size_t count, size_t count2, Char ch) -> basic_small_string& {
         auto [cap, old_size] = buffer_type::get_capacity_and_size();
-        if (pos > old_size) [[unlikely]] {
+        size_type tail = 0;
+        if (!safe::try_bounded_sub(old_size, pos, &tail)) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("replace: pos is out of range");
         }
         if (count2 == 0) [[unlikely]] {
@@ -741,21 +750,26 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         if (count2 > Core<Char, NullTerminated>::max_size()) [[unlikely]] {
             SMALLSTRING_THROW_LENGTH_ERROR("replace: resulting string exceeds max_size");
         }
-        const size_t tail = safe::checked_sub_or_trap(old_size, pos);
-        count = detail::min_val(count, tail);
-        const size_t cap_after_pos = safe::checked_sub_or_trap(cap, pos);
+        const size_type real_count = safe::narrow_or_trap<size_type>(detail::min_val<size_t>(count, tail));
+        size_type cap_after_pos = 0;
+        if (!safe::try_bounded_sub(cap, pos, &cap_after_pos)) [[unlikely]] {
+            safe::trap();
+        }
 
-        if (count >= tail && count2 <= cap_after_pos) {
+        if (real_count >= tail && count2 <= cap_after_pos) {
             std::memset(buffer_type::get_buffer() + pos, ch, count2);
             const size_t new_size = safe::checked_add_or_trap(pos, count2);
             buffer_type::set_size(safe::narrow_or_trap<size_type>(new_size));
             return *this;
         }
-        if (count == count2) {
+        if (real_count == count2) {
             std::memset(buffer_type::get_buffer() + pos, ch, count2);
             return *this;
         }
-        const size_t kept = safe::checked_sub_or_trap(old_size, count);
+        size_type kept = 0;
+        if (!safe::try_bounded_sub(old_size, real_count, &kept)) [[unlikely]] {
+            safe::trap();
+        }
         size_t new_size = 0;
         if (!safe::checked_add_size(kept, count2, &new_size) ||
             new_size > Core<Char, NullTerminated>::max_size()) [[unlikely]] {
@@ -769,14 +783,15 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         }
         std::memset(p, ch, count2);
         p += count2;
-        detail::copy_range(begin() + pos + count, end(), p);
+        detail::copy_range(begin() + pos + real_count, end(), p);
         *this = std::move(ret);
         return *this;
     }
 
     auto replace(size_t pos, size_t count, const Char* str, size_t count2) -> basic_small_string& {
         auto [cap, old_size] = buffer_type::get_capacity_and_size();
-        if (pos > old_size) [[unlikely]] {
+        size_type tail = 0;
+        if (!safe::try_bounded_sub(old_size, pos, &tail)) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("replace: pos is out of range");
         }
         if (count2 == 0) [[unlikely]] {
@@ -785,21 +800,26 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         if (count2 > Core<Char, NullTerminated>::max_size()) [[unlikely]] {
             SMALLSTRING_THROW_LENGTH_ERROR("replace: resulting string exceeds max_size");
         }
-        const size_t tail = safe::checked_sub_or_trap(old_size, pos);
-        count = detail::min_val(count, tail);
-        const size_t cap_after_pos = safe::checked_sub_or_trap(cap, pos);
+        const size_type real_count = safe::narrow_or_trap<size_type>(detail::min_val<size_t>(count, tail));
+        size_type cap_after_pos = 0;
+        if (!safe::try_bounded_sub(cap, pos, &cap_after_pos)) [[unlikely]] {
+            safe::trap();
+        }
 
-        if (count >= tail && count2 <= cap_after_pos) {
+        if (real_count >= tail && count2 <= cap_after_pos) {
             std::memmove(buffer_type::get_buffer() + pos, str, count2);
             const size_t new_size = safe::checked_add_or_trap(pos, count2);
             buffer_type::set_size(safe::narrow_or_trap<size_type>(new_size));
             return *this;
         }
-        if (count == count2) {
+        if (real_count == count2) {
             std::memmove(buffer_type::get_buffer() + pos, str, count2);
             return *this;
         }
-        const size_t kept = safe::checked_sub_or_trap(old_size, count);
+        size_type kept = 0;
+        if (!safe::try_bounded_sub(old_size, real_count, &kept)) [[unlikely]] {
+            safe::trap();
+        }
         size_t new_size = 0;
         if (!safe::checked_add_size(kept, count2, &new_size) ||
             new_size > Core<Char, NullTerminated>::max_size()) [[unlikely]] {
@@ -813,7 +833,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         }
         std::memcpy(p, str, count2);
         p += count2;
-        detail::copy_range(begin() + pos + count, end(), p);
+        detail::copy_range(begin() + pos + real_count, end(), p);
         *this = std::move(ret);
         return *this;
     }
@@ -890,10 +910,11 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     auto replace(size_t pos, size_t count, const StringViewLike& view, size_t pos2, size_t count2 = npos)
       -> basic_small_string& {
-        if (pos2 > view.size()) [[unlikely]] {
+        size_t remaining = 0;
+        if (!safe::checked_sub_size(view.size(), pos2, &remaining)) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("replace: pos2 is out of range");
         }
-        count2 = detail::min_val(count2, safe::checked_sub_or_trap(view.size(), pos2));
+        count2 = detail::min_val(count2, remaining);
         const auto* source = view.data();
         if (pos2 != 0) {
             source += pos2;
@@ -904,11 +925,11 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     // --- Copy, resize, swap ---
 
     auto copy(Char* dest, size_t count = npos, size_t pos = 0) const -> size_t {
-        const auto current_size = size();
-        if (pos > current_size) [[unlikely]] {
+        size_type remaining = 0;
+        if (!safe::try_bounded_sub(length(), pos, &remaining)) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("copy's pos > size()");
         }
-        count = detail::min_val(count, safe::checked_sub_or_trap(current_size, pos));
+        count = detail::min_val<size_t>(count, remaining);
         if (count > 0) {
             std::memcpy(dest, data() + pos, count);
         }
@@ -919,14 +940,15 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         Assert(count <= std::numeric_limits<size_type>::max(), "count exceeds size_type maximum");
         const auto size_type_count = safe::narrow_or_trap<size_type>(count);
         auto [cap, old_size] = buffer_type::get_capacity_and_size();
-        if (count <= old_size) [[likely]] {
+        size_type grow_len = 0;
+        if (!safe::try_bounded_sub(size_type_count, old_size, &grow_len) || grow_len == 0) [[likely]] {
             buffer_type::set_size(size_type_count);
             return;
         }
-        if (count > cap) {
+        if (size_type_count > cap) {
             buffer_type::template reserve_capacity<true>(size_type_count);
         }
-        std::memset(data() + old_size, ch, safe::checked_sub_or_trap(count, old_size));
+        std::memset(data() + old_size, ch, grow_len);
         buffer_type::set_size(size_type_count);
     }
 
@@ -1096,10 +1118,11 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
 
     [[nodiscard]] constexpr auto compare(size_t pos1, size_t count1, const basic_small_string& other, size_t pos2,
                                          size_t count2 = npos) const -> int {
-        if (pos2 > other.size()) [[unlikely]] {
+        size_type remaining = 0;
+        if (!safe::try_bounded_sub(other.length(), pos2, &remaining)) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("compare: pos2 is out of range");
         }
-        count2 = detail::min_val(count2, safe::checked_sub_or_trap(other.size(), pos2));
+        count2 = detail::min_val<size_t>(count2, remaining);
         return compare(pos1, count1, other.data() + pos2, count2);
     }
 
@@ -1112,10 +1135,11 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     }
 
     [[nodiscard]] constexpr auto compare(size_t pos1, size_t count1, const Char* str, size_t count2) const -> int {
-        if (pos1 > size()) [[unlikely]] {
+        size_type remaining = 0;
+        if (!safe::try_bounded_sub(length(), pos1, &remaining)) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("compare: pos1 is out of range");
         }
-        count1 = detail::min_val(count1, safe::checked_sub_or_trap(size(), pos1));
+        count1 = detail::min_val<size_t>(count1, remaining);
         const auto r = traits_type::compare(data() + pos1, str, detail::min_val<size_t>(count1, count2));
         return r != 0 ? r : (count1 > count2 ? 1 : (count1 < count2 ? -1 : 0));
     }
@@ -1139,10 +1163,11 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     [[nodiscard]] constexpr auto compare(size_t pos1, size_t count1, const StringViewLike& rhs, size_t pos2,
                                          size_t count2 = npos) const -> int {
-        if (pos2 > rhs.size()) [[unlikely]] {
+        size_t remaining = 0;
+        if (!safe::checked_sub_size(rhs.size(), pos2, &remaining)) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("compare: pos2 is out of range");
         }
-        count2 = detail::min_val<size_t>(count2, safe::checked_sub_or_trap(rhs.size(), pos2));
+        count2 = detail::min_val<size_t>(count2, remaining);
         return compare(pos1, count1, rhs.data() + pos2, count2);
     }
 
@@ -1169,21 +1194,18 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     [[nodiscard]] constexpr auto contains(const Char* str) const noexcept -> bool { return view().contains(str); }
 
     [[nodiscard]] constexpr auto substr(size_t pos = 0, size_t count = npos) const& -> basic_small_string {
-        const auto current_size = this->size();
-        if (pos > current_size) [[unlikely]] {
+        size_type remaining = 0;
+        if (!safe::try_bounded_sub(length(), pos, &remaining)) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("substr: pos is out of range");
         }
-        const size_t remaining = safe::checked_sub_or_trap(current_size, pos);
-        return basic_small_string{data() + pos, safe::narrow_or_trap<size_type>(detail::min_val<size_t>(count, remaining)),
-                                  get_allocator()};
+        return basic_small_string{data() + pos, detail::min_val<size_t>(count, remaining), get_allocator()};
     }
 
     [[nodiscard]] constexpr auto substr(size_t pos = 0, size_t count = npos) && -> basic_small_string {
-        const auto current_size = this->size();
-        if (pos > current_size) [[unlikely]] {
+        size_type remaining = 0;
+        if (!safe::try_bounded_sub(length(), pos, &remaining)) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("substr: pos is out of range");
         }
-        const size_t remaining = safe::checked_sub_or_trap(current_size, pos);
         erase(0, pos);
         if (count < remaining) {
             resize(count);

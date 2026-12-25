@@ -212,9 +212,12 @@ struct malloc_core
         return is_external() ? ext_capacity() : internal_buffer_size();
     }
 
-    [[nodiscard, gnu::always_inline]] auto idle_capacity() const noexcept -> size_type {
-        return is_external() ? safe::checked_sub_u32_or_trap(ext_capacity(), ext_size())
-                             : safe::checked_sub_u32_or_trap(internal_buffer_size(), inl.size_and_flag);
+    [[nodiscard, gnu::always_inline]] auto has_spare_capacity(size_type add) const noexcept -> bool {
+        if (is_external()) {
+            return (ext.size + safe::range_from_u32(add)) <= ext_capacity_range();
+        }
+        return (safe::range_from_u32(inl.size_and_flag) + safe::range_from_u32(add)) <=
+               safe::range_from_u32(internal_buffer_size());
     }
 
     [[nodiscard, gnu::always_inline]] auto get_capacity_and_size() const noexcept -> capacity_and_size<size_type> {
@@ -289,7 +292,12 @@ struct malloc_core
                 ext.ptr[ext_size()] = '\0';
             }
         } else {
-            set_internal_size(safe::checked_add_u32_or_trap(inl.size_and_flag, delta));
+            const auto next = safe::range_from_u32(inl.size_and_flag) + safe::range_from_u32(delta);
+            safe::range_u32<0, 16> inl_next;
+            if (!inl_next.try_set_at_most(next, safe::range_from_masked_u32<15U>(internal_buffer_size()))) [[unlikely]] {
+                safe::trap();
+            }
+            set_internal_size(inl_next.template to<size_type>());
         }
     }
 
@@ -303,7 +311,11 @@ struct malloc_core
                 ext.ptr[ext_size()] = '\0';
             }
         } else {
-            set_internal_size(safe::checked_sub_u32_or_trap(inl.size_and_flag, delta));
+            uint32_t next = 0;
+            if (!safe::try_bounded_sub(inl.size_and_flag, delta, &next)) [[unlikely]] {
+                safe::trap();
+            }
+            set_internal_size(next);
         }
     }
 
@@ -316,7 +328,11 @@ struct malloc_core
                 ext.ptr[ext_size()] = '\0';
             }
         } else {
-            const size_type next = safe::checked_sub_u32_or_trap(inl.size_and_flag, 1U);
+            auto inl_sz = safe::range_from_u32(inl.size_and_flag);
+            if (!inl_sz.try_decrement()) [[unlikely]] {
+                safe::trap();
+            }
+            const size_type next = inl_sz.template to<size_type>();
             bytes[15] = safe::narrow_or_trap<uint8_t>(next);
             if constexpr (NullTerminated) {
                 inl.data[next] = '\0';
@@ -444,16 +460,22 @@ class small_string_buffer
    protected:
     [[nodiscard, gnu::always_inline]] static constexpr auto round_external_cap(size_t required) -> size_type {
         constexpr size_type kMaxCap = core_type::max_size();
-        if (required > kMaxCap) [[unlikely]] {
+        safe::range_u32<0, uint64_t{kMaxCap} + 1ULL> req_r;
+        if (!req_r.try_set(required)) [[unlikely]] {
             throw_length_error();
         }
-        size_t with_nul = 0;
-        if (!safe::checked_add_size(required, size_t{NullTerminated ? 1U : 0U}, &with_nul)) [[unlikely]] {
-            throw_length_error();
+        const auto with_nul = req_r + safe::range_from_u32(NullTerminated ? 1U : 0U);
+        const uint64_t total = detail::AlignUpTo<8>(safe::narrow_or_trap<uint64_t>(with_nul.value()));
+        uint32_t usable = kMaxCap;
+        if (total <= kMaxCap) {
+            const auto total_r = safe::range_from_u32(safe::narrow_or_trap<uint32_t>(total));
+            const auto diff = total_r - safe::range_from_u32(NullTerminated ? 1U : 0U);
+            safe::range_u32<0> usable_r;
+            if (usable_r.try_set(diff.value())) {
+                usable = detail::min_val(usable_r.template to<size_type>(), kMaxCap);
+            }
         }
-        const size_t total = safe::narrow_or_trap<size_t>(detail::AlignUpTo<8>(with_nul));
-        const size_t usable = safe::checked_sub_or_trap(total, size_t{NullTerminated ? 1U : 0U});
-        return safe::narrow_or_trap<size_type>(detail::min_val<size_t>(usable, kMaxCap));
+        return usable;
     }
 
     [[nodiscard, gnu::always_inline]] static constexpr auto calculate_grown_capacity(
@@ -506,7 +528,7 @@ class small_string_buffer
     }
 
     [[gnu::always_inline]] void allocate_more(size_type new_append_size) {
-        if (_core.idle_capacity() >= new_append_size) [[likely]] {
+        if (_core.has_spare_capacity(new_append_size)) [[likely]] {
             return;
         }
         grow_for_append(new_append_size);
@@ -615,7 +637,9 @@ class small_string_buffer
 
     [[nodiscard, gnu::always_inline]] auto is_inline() const noexcept -> bool { return _core.is_inline(); }
     [[nodiscard, gnu::always_inline]] auto is_external() const noexcept -> bool { return _core.is_external(); }
-    [[nodiscard, gnu::always_inline]] auto idle_capacity() const noexcept -> size_type { return _core.idle_capacity(); }
+    [[nodiscard, gnu::always_inline]] auto has_spare_capacity(size_type add) const noexcept -> bool {
+        return _core.has_spare_capacity(add);
+    }
 
     [[nodiscard, gnu::always_inline]] auto get_capacity_and_size() const noexcept -> capacity_and_size<size_type> {
         return _core.get_capacity_and_size();

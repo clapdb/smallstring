@@ -2728,41 +2728,34 @@ TEST_CASE("string::small_string") {
     CHECK_EQ(t3.capacity(), 6);
 }
 
-// TEST_CASE("small_string::calculate_the_buffer_size") {
-//     uint32_t old_str_size = 5287U;
-//     auto new_buffer_size_and_type = calculate_new_buffer_size(old_str_size);
-//     CHECK_EQ(new_buffer_size_and_type.buffer_size, 5296);
-//     CHECK_EQ(new_buffer_size_and_type.core_type, CoreType::Delta);
-
-//     // uint32_t old_str_size1 = 4U;
-//     // auto new_buffer_size_and_type_2 = calculate_new_buffer_size<false>(old_str_size1);
-//     // CHECK_EQ(new_buffer_size_and_type_2.buffer_size, 16);
-//     // CHECK_EQ(new_buffer_size_and_type_2.core_type, CoreType::Internal);
-// }
-TEST_CASE("tiny_string::core_type") {
+TEST_CASE("tiny_string::storage_state") {
     tiny_string str1_empty;
-    CHECK_EQ(str1_empty.get_core_type(), 0);
+    CHECK(str1_empty.is_inline());
+    CHECK(!str1_empty.is_external());
 
     tiny_string str1_short("12345678");
-    CHECK_EQ(str1_short.get_core_type(), 1);
+    CHECK(str1_short.is_external());
 
-    tiny_string str1_median(
+    tiny_string str1_long(
       "12345678901234567890123456789012345678901234567890123456789012345678901234567890,"
       "12345678901234567890123456789012345678901234567890123456789012345678901234567890,"
       "12345678901234567890123456789012345678901234567890123456789012345678901234567890,"
       "12345678901234567890123456789012345678901234567890123456789012345678901234567890,");
-    CHECK_EQ(str1_median.get_core_type(), 2);
+    CHECK(str1_long.is_external());
 }
 
-TEST_CASE("small_string::core_type") {
+TEST_CASE("small_string::storage_state") {
     small_string str1_empty;
-    CHECK_EQ(str1_empty.get_core_type(), 0);
+    CHECK(str1_empty.is_inline());
+    CHECK(!str1_empty.is_external());
 
     small_string str1_inline("12345678901234");
-    CHECK_EQ(str1_inline.get_core_type(), 0);
+    CHECK(str1_inline.is_inline());
+    CHECK(!str1_inline.is_external());
 
     small_string str1_ext("123456789012345");
-    CHECK_EQ(str1_ext.get_core_type(), 1);
+    CHECK(!str1_ext.is_inline());
+    CHECK(str1_ext.is_external());
 }
 
 TEST_CASE("tiny_string::capacity") {

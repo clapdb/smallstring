@@ -142,11 +142,16 @@ TEST_CASE("small_string (16B) / tiny_string (8B) exhaustive semantics") {
 
         // Grow -> shrink_to_fit back into inline SSO
         small::small_string s("hello");
+        CHECK(s.is_inline());
+        CHECK(!s.is_external());
         s.append(100, 'x');
+        CHECK(!s.is_inline());
+        CHECK(s.is_external());
         CHECK(s.size() == 105);
         CHECK(s.c_str()[105] == '\0');
         s.resize(10);
         s.shrink_to_fit();
+        CHECK(s.is_inline());
         CHECK(s.capacity() == 14);
         CHECK(s == "helloxxxxx");
         CHECK(s.c_str()[10] == '\0');

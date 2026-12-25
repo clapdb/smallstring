@@ -44,6 +44,7 @@ module;
 #include "safecpp/byte_span.h"
 #include "safecpp/checked_arithmetic.h"
 #include "safecpp/integer_types.h"
+#include "safecpp/range_int.h"
 #include "safecpp/trap.h"
 #endif
 

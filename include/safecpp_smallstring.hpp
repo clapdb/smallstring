@@ -40,6 +40,7 @@
 #include "safecpp/byte_span.h"
 #include "safecpp/checked_arithmetic.h"
 #include "safecpp/integer_types.h"
+#include "safecpp/range_int.h"
 #include "safecpp/trap.h"
 #endif
 
@@ -242,6 +243,144 @@ template <typename To, typename From>
 
 [[nodiscard, gnu::always_inline]] constexpr auto widen_size(std::uint32_t v) noexcept -> std::size_t {
     return v;
+}
+
+#if defined(SMALLSTRING_USE_SAFECPP)
+template <std::uint32_t Begin,
+          std::uint64_t End = std::uint64_t{std::numeric_limits<std::uint32_t>::max()} + 1ULL>
+using range_u32 = safecpp::range_u32<Begin, End>;
+
+[[nodiscard, gnu::always_inline]] constexpr auto range_from_u32(std::uint32_t v) noexcept
+    -> safecpp::range_u32<0> {
+    return safecpp::range_u32<0>(v);
+}
+
+template <std::uint32_t Mask>
+[[nodiscard, gnu::always_inline]] constexpr auto range_from_masked_u32(std::uint32_t v) noexcept
+    -> safecpp::range_u32<0, std::uint64_t{Mask} + 1ULL> {
+    safecpp::range_u32<0, std::uint64_t{Mask} + 1ULL> out;
+    if (!out.try_set(v & Mask)) [[unlikely]] {
+        trap();
+    }
+    return out;
+}
+#else
+// Zero-dependency 4-byte fallback matching safecpp::range_u32<Begin, End> when
+// building without safecpp headers (SMALLSTRING_USE_SAFECPP=0).
+template <std::uint32_t Begin, std::uint64_t End = std::uint64_t{std::numeric_limits<std::uint32_t>::max()} + 1ULL>
+class range_u32 {
+    static_assert(End <= (std::uint64_t{std::numeric_limits<std::uint32_t>::max()} + 1ULL));
+    static_assert(Begin < End);
+
+    std::uint32_t value_ = Begin;
+
+   public:
+    constexpr range_u32() = default;
+
+    explicit constexpr range_u32(std::uint32_t v) noexcept
+        requires(Begin == 0 && End == std::uint64_t{std::numeric_limits<std::uint32_t>::max()} + 1ULL)
+        : value_(v) {}
+
+    [[nodiscard, gnu::always_inline]] constexpr auto value() const noexcept -> std::int64_t { return value_; }
+
+    template <typename T>
+    [[nodiscard, gnu::always_inline]] constexpr auto to() const noexcept -> T {
+        return value_;
+    }
+
+    template <typename T>
+    [[nodiscard, gnu::always_inline]] constexpr auto try_set(T v) noexcept -> bool {
+        std::uint32_t narrowed = 0;
+        if (!try_narrow<std::uint32_t>(v, &narrowed)) {
+            return false;
+        }
+        if (narrowed < Begin || narrowed >= End) {
+            return false;
+        }
+        value_ = narrowed;
+        return true;
+    }
+
+    [[nodiscard, gnu::always_inline]] constexpr auto try_decrement() noexcept -> bool {
+        if (value_ <= Begin) {
+            return false;
+        }
+        --value_;
+        return true;
+    }
+
+    template <typename Val, std::uint32_t LimitBegin, std::uint64_t LimitEnd>
+    [[nodiscard, gnu::always_inline]] constexpr auto try_set_at_most(
+        Val val, range_u32<LimitBegin, LimitEnd> limit) noexcept -> bool {
+        if (val.value() > limit.value()) {
+            return false;
+        }
+        return try_set(val.value());
+    }
+};
+
+struct range_i64_val {
+    std::int64_t v;
+    [[nodiscard, gnu::always_inline]] constexpr auto value() const noexcept -> std::int64_t { return v; }
+};
+
+template <std::uint32_t B1, std::uint64_t E1, std::uint32_t B2, std::uint64_t E2>
+[[nodiscard, gnu::always_inline]] constexpr auto operator+(
+    range_u32<B1, E1> a, range_u32<B2, E2> b) noexcept -> range_i64_val {
+    return {a.value() + b.value()};
+}
+
+template <std::uint32_t B1, std::uint64_t E1, std::uint32_t B2, std::uint64_t E2>
+[[nodiscard, gnu::always_inline]] constexpr auto operator-(
+    range_u32<B1, E1> a, range_u32<B2, E2> b) noexcept -> range_i64_val {
+    return {a.value() - b.value()};
+}
+
+template <std::uint32_t B, std::uint64_t E>
+[[nodiscard, gnu::always_inline]] constexpr auto operator<=(
+    range_i64_val a, range_u32<B, E> b) noexcept -> bool {
+    return a.v <= b.value();
+}
+
+[[nodiscard, gnu::always_inline]] constexpr auto range_from_u32(std::uint32_t v) noexcept -> range_u32<0> {
+    return range_u32<0>(v);
+}
+
+template <std::uint32_t Mask>
+[[nodiscard, gnu::always_inline]] constexpr auto range_from_masked_u32(std::uint32_t v) noexcept
+    -> range_u32<0, std::uint64_t{Mask} + 1ULL> {
+    range_u32<0, std::uint64_t{Mask} + 1ULL> out;
+    if (!out.try_set(v & Mask)) [[unlikely]] {
+        trap();
+    }
+    return out;
+}
+#endif
+
+// Range-proven non-negative subtraction: returns true and writes (total - offset)
+// when offset <= total, using range_u32 arithmetic with zero checked_sub/trap.
+[[nodiscard, gnu::always_inline]] constexpr auto try_bounded_sub(
+    std::uint32_t total, std::size_t offset, std::uint32_t* out) noexcept -> bool {
+    range_u32<0> off_r;
+    if (!off_r.try_set(offset)) {
+        return false;
+    }
+    const auto diff = range_from_u32(total) - off_r;
+    range_u32<0> rem_r;
+    if (!rem_r.try_set(diff.value())) {
+        return false;
+    }
+    *out = rem_r.template to<std::uint32_t>();
+    return true;
+}
+
+template <typename Range, typename T>
+[[gnu::always_inline]] constexpr void set_range_u32_at_most_or_trap(
+    Range& dst, T value, Range limit) noexcept {
+    const auto candidate = range_from_u32(value);
+    if (!dst.try_set_at_most(candidate, limit)) [[unlikely]] {
+        trap();
+    }
 }
 
 [[nodiscard, gnu::always_inline]] constexpr auto scale_capacity(

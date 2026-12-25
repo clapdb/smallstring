@@ -14,8 +14,6 @@
 
 #pragma once
 
-#pragma once
-
 // Internal header included by smallstring.hpp (also module-owned when SMALLSTRING_MODULE_INTERFACE is set).
 // Defines shared primitives and the 16-byte Pure-SSO core/buffer (`malloc_core`, `pmr_core`, `small_string_buffer`).
 
@@ -34,8 +32,25 @@ template <uint64_t N>
     if (!safe::checked_add_u64(n, N - 1, &sum)) [[unlikely]] {
         safe::trap();
     }
-    return sum & static_cast<uint64_t>(-N);
+    return sum & ~uint64_t{N - 1U};
 }
+
+inline constexpr uint64_t kLowByteMask[9] = {
+    0x0000000000000000ULL,
+    0x00000000000000FFULL,
+    0x000000000000FFFFULL,
+    0x0000000000FFFFFFULL,
+    0x00000000FFFFFFFFULL,
+    0x000000FFFFFFFFFFULL,
+    0x0000FFFFFFFFFFFFULL,
+    0x00FFFFFFFFFFFFFFULL,
+    0xFFFFFFFFFFFFFFFFULL,
+};
+
+inline constexpr uint8_t kCompareShift[16] = {
+    0, 56, 48, 40, 32, 24, 16, 8,
+    0, 56, 48, 40, 32, 24, 16, 8,
+};
 
 template <typename T>
 [[nodiscard, gnu::always_inline]] constexpr auto min_val(T a, T b) noexcept -> T {
@@ -53,23 +68,31 @@ constexpr auto copy_range(InputIt first, InputIt last, OutputIt out) -> OutputIt
                   std::is_same_v<std::remove_cv_t<std::remove_pointer_t<InputIt>>,
                                  std::remove_cv_t<std::remove_pointer_t<OutputIt>>> &&
                   std::is_trivially_copyable_v<std::remove_pointer_t<OutputIt>>) {
-        const auto n = static_cast<size_t>(last - first);
+        const auto n = safe::checked_ptr_diff(last, first);
         if (n > 0) {
             std::memmove(out, first, n * sizeof(*out));
         }
         return out + n;
     }
     using OutVal = std::remove_reference_t<decltype(*out)>;
+    using InVal = std::remove_cvref_t<decltype(*first)>;
     for (; first != last; ++first, ++out) {
-        *out = static_cast<OutVal>(*first);
+        if constexpr (std::is_same_v<InVal, OutVal>) {
+            *out = *first;
+        } else if constexpr (std::is_same_v<OutVal, char> && sizeof(InVal) == 1 && std::is_integral_v<InVal>) {
+            const int byte_val = *first;
+            *out = std::char_traits<char>::to_char_type(byte_val);
+        } else if constexpr (std::is_same_v<InVal, char> && sizeof(OutVal) == 1 && std::is_unsigned_v<OutVal>) {
+            *out = safe::narrow_or_trap<OutVal>(std::char_traits<char>::to_int_type(*first));
+        } else {
+            *out = safe::narrow_or_trap<OutVal>(*first);
+        }
     }
     return out;
 }
 }  // namespace detail
 
 using detail::AlignUpTo;
-using detail::kMinAlignSize;
-
 using detail::kMinAlignSize;
 
 /**
@@ -103,15 +126,15 @@ enum class CoreType : uint8_t
 
 /// @brief Constant representing the Internal core type as uint8_t
 /// @note Used for efficient type checking and storage classification
-constexpr inline auto kIsInternal = static_cast<uint8_t>(CoreType::Internal);
+constexpr inline uint8_t kIsInternal = std::to_underlying(CoreType::Internal);
 
 /// @brief Constant representing the Short core type as uint8_t
 /// @note Used for efficient type checking and storage classification
-constexpr inline auto kIsShort = static_cast<uint8_t>(CoreType::Short);
+constexpr inline uint8_t kIsShort = std::to_underlying(CoreType::Short);
 
 /// @brief Constant representing the Long core type as uint8_t
 /// @note Used for efficient type checking and storage classification
-constexpr inline auto kIsLong = static_cast<uint8_t>(CoreType::Long);
+constexpr inline uint8_t kIsLong = std::to_underlying(CoreType::Long);
 
 /**
  * @brief Combines buffer size information with core type flag
@@ -203,7 +226,7 @@ struct malloc_core
     }
 
     [[nodiscard, gnu::always_inline]] auto is_external() const noexcept -> bool {
-        return static_cast<int8_t>(bytes[15]) < 0;
+        return bytes[15] >= 0x80U;
     }
 
     [[nodiscard, gnu::always_inline]] auto ext_capacity() const noexcept -> size_type {
@@ -227,7 +250,8 @@ struct malloc_core
     }
 
     [[nodiscard, gnu::always_inline]] auto size() const noexcept -> size_type {
-        return is_external() ? ext.size : static_cast<size_type>(inl.size_and_flag);
+        const size_type inl_sz = inl.size_and_flag;
+        return is_external() ? ext.size : inl_sz;
     }
 
     [[nodiscard, gnu::always_inline]] auto capacity() const noexcept -> size_type {
@@ -235,15 +259,15 @@ struct malloc_core
     }
 
     [[nodiscard, gnu::always_inline]] auto idle_capacity() const noexcept -> size_type {
-        return is_external() ? (ext_capacity() - ext.size)
-                             : (internal_buffer_size() - static_cast<size_type>(inl.size_and_flag));
+        return is_external() ? safe::checked_sub_u32_or_trap(ext_capacity(), ext.size)
+                             : safe::checked_sub_u32_or_trap(internal_buffer_size(), inl.size_and_flag);
     }
 
     [[nodiscard, gnu::always_inline]] auto get_capacity_and_size() const noexcept -> capacity_and_size<size_type> {
         if (is_external()) {
             return {.capacity = ext_capacity(), .size = ext.size};
         }
-        return {.capacity = internal_buffer_size(), .size = static_cast<size_type>(inl.size_and_flag)};
+        return {.capacity = internal_buffer_size(), .size = inl.size_and_flag};
     }
 
     [[nodiscard, gnu::always_inline]] auto get_string_view() const noexcept -> std::basic_string_view<Char> {
@@ -255,7 +279,7 @@ struct malloc_core
 
     [[gnu::always_inline]] void set_internal_size(size_type sz) noexcept {
         Assert(sz <= internal_buffer_size(), "internal size out of range");
-        bytes[15] = static_cast<uint8_t>(sz);
+        bytes[15] = safe::narrow_or_trap<uint8_t>(sz);
         if constexpr (NullTerminated) {
             if (sz <= internal_buffer_size()) [[likely]] {
                 inl.data[sz] = '\0';
@@ -285,23 +309,23 @@ struct malloc_core
 
     [[gnu::always_inline]] void increase_size_and_term(size_type delta) noexcept {
         if (is_external()) {
-            ext.size += delta;
+            ext.size = safe::checked_add_u32_or_trap(ext.size, delta);
             if constexpr (NullTerminated) {
                 ext.ptr[ext.size] = '\0';
             }
         } else {
-            set_internal_size(static_cast<size_type>(inl.size_and_flag) + delta);
+            set_internal_size(safe::checked_add_u32_or_trap(inl.size_and_flag, delta));
         }
     }
 
     [[gnu::always_inline]] void decrease_size_and_term(size_type delta) noexcept {
         if (is_external()) {
-            ext.size -= delta;
+            ext.size = safe::checked_sub_u32_or_trap(ext.size, delta);
             if constexpr (NullTerminated) {
                 ext.ptr[ext.size] = '\0';
             }
         } else {
-            set_internal_size(static_cast<size_type>(inl.size_and_flag) - delta);
+            set_internal_size(safe::checked_sub_u32_or_trap(inl.size_and_flag, delta));
         }
     }
 
@@ -411,19 +435,23 @@ class small_string_buffer
         if (required > kMaxCap) [[unlikely]] {
             throw_length_error();
         }
-        const size_t total = (required + (NullTerminated ? 1U : 0U) + 7U) & ~size_t{7};
-        const size_t usable = total - (NullTerminated ? 1U : 0U);
-        return static_cast<size_type>(detail::min_val<size_t>(usable, kMaxCap));
+        size_t with_nul = 0;
+        if (!safe::checked_add_size(required, size_t{NullTerminated ? 1U : 0U}, &with_nul)) [[unlikely]] {
+            throw_length_error();
+        }
+        const size_t total = safe::narrow_or_trap<size_t>(detail::AlignUpTo<8>(with_nul));
+        const size_t usable = safe::checked_sub_or_trap(total, size_t{NullTerminated ? 1U : 0U});
+        return safe::narrow_or_trap<size_type>(detail::min_val<size_t>(usable, kMaxCap));
     }
 
     [[nodiscard, gnu::always_inline]] auto allocate_external(size_type usable_cap) -> Char* {
-        const size_t alloc_bytes = static_cast<size_t>(usable_cap) + (NullTerminated ? 1U : 0U);
+        const size_t alloc_bytes = safe::checked_add_or_trap(usable_cap, size_t{NullTerminated ? 1U : 0U});
         if constexpr (core_type::use_std_allocator::value) {
             void* p = std::malloc(alloc_bytes);
             if (p == nullptr) [[unlikely]] {
                 throw_bad_alloc();
             }
-            return static_cast<Char*>(p);
+            return reinterpret_cast<Char*>(p);
         } else {
             return _core.pmr_allocator.allocate(alloc_bytes);
         }
@@ -433,14 +461,14 @@ class small_string_buffer
         if constexpr (core_type::use_std_allocator::value) {
             std::free(ptr);
         } else {
-            const size_t alloc_bytes = static_cast<size_t>(usable_cap) + (NullTerminated ? 1U : 0U);
+            const size_t alloc_bytes = safe::checked_add_or_trap(usable_cap, size_t{NullTerminated ? 1U : 0U});
             _core.pmr_allocator.deallocate(ptr, alloc_bytes);
         }
     }
 
    protected:
     [[nodiscard, gnu::always_inline]] consteval static inline auto max_aligned_long_buffer_size() noexcept -> size_t {
-        return static_cast<size_t>(core_type::max_long_buffer_size());
+        return core_type::max_long_buffer_size();
     }
 
     [[nodiscard, gnu::always_inline]] constexpr static inline auto calculate_new_buffer_size(size_t size)
@@ -454,9 +482,8 @@ class small_string_buffer
     [[nodiscard, gnu::always_inline]] constexpr static inline auto calculate_new_buffer_size(size_t size,
                                                                                              float growth)
       -> buffer_type_and_size<size_type> {
-        const double grown_d = static_cast<double>(size) * static_cast<double>(growth);
         constexpr size_t kMaxCap = core_type::max_long_buffer_size();
-        const size_t target = grown_d >= static_cast<double>(kMaxCap) ? kMaxCap : static_cast<size_t>(grown_d);
+        const size_t target = safe::scale_capacity(size, growth, kMaxCap);
         return calculate_new_buffer_size(detail::max_val(size, target));
     }
 
@@ -474,26 +501,27 @@ class small_string_buffer
 
     [[gnu::always_inline]] constexpr inline void initial_allocate(size_t new_string_size) {
         if (new_string_size <= core_type::internal_buffer_size()) {
-            _core.set_internal_size(static_cast<size_type>(new_string_size));
+            _core.set_internal_size(safe::narrow_or_trap<size_type>(new_string_size));
             return;
         }
         const size_type cap = round_external_cap(new_string_size);
         Char* p = allocate_external(cap);
-        _core.set_external(p, static_cast<size_type>(new_string_size), cap);
+        _core.set_external(p, safe::narrow_or_trap<size_type>(new_string_size), cap);
     }
 
     template <Need0 Term = Need0::Yes>
     [[gnu::noinline]] void grow_for_append(size_type add_count) {
         const bool was_ext = _core.is_external();
-        const size_type old_size = was_ext ? _core.ext.size : static_cast<size_type>(_core.inl.size_and_flag);
-        const size_t needed = static_cast<size_t>(old_size) + static_cast<size_t>(add_count);
+        const size_type inl_sz = _core.inl.size_and_flag;
+        const size_type old_size = was_ext ? _core.ext.size : inl_sz;
+        const size_t needed = safe::checked_add_or_trap(old_size, add_count);
         constexpr size_t kMaxCap = core_type::max_long_buffer_size();
         if (needed > kMaxCap) [[unlikely]] {
             throw_length_error();
         }
         const size_t cur_cap =
-          was_ext ? static_cast<size_t>(_core.ext_capacity()) : static_cast<size_t>(core_type::internal_buffer_size());
-        const size_t grown = static_cast<size_t>(static_cast<double>(cur_cap) * static_cast<double>(Growth));
+          was_ext ? safe::widen_size(_core.ext_capacity()) : safe::widen_size(core_type::internal_buffer_size());
+        const size_t grown = safe::scale_capacity(cur_cap, Growth, kMaxCap);
         const size_t target = detail::min_val<size_t>(detail::max_val(needed, grown), kMaxCap);
         const size_type new_cap = round_external_cap(target);
         Char* new_ptr = allocate_external(new_cap);
@@ -514,15 +542,16 @@ class small_string_buffer
     [[gnu::noinline]] void grow_and_append(const Char* s, size_type add_count) {
         const bool was_ext = _core.is_external();
         const Char* cur = was_ext ? _core.ext.ptr : _core.inl.data;
-        const size_type old_size = was_ext ? _core.ext.size : static_cast<size_type>(_core.inl.size_and_flag);
-        const size_t needed = static_cast<size_t>(old_size) + static_cast<size_t>(add_count);
+        const size_type inl_sz = _core.inl.size_and_flag;
+        const size_type old_size = was_ext ? _core.ext.size : inl_sz;
+        const size_t needed = safe::checked_add_or_trap(old_size, add_count);
         constexpr size_t kMaxCap = core_type::max_long_buffer_size();
         if (needed > kMaxCap) [[unlikely]] {
             throw_length_error();
         }
         const size_t cur_cap =
-          was_ext ? static_cast<size_t>(_core.ext_capacity()) : static_cast<size_t>(core_type::internal_buffer_size());
-        const size_t grown = static_cast<size_t>(static_cast<double>(cur_cap) * static_cast<double>(Growth));
+          was_ext ? safe::widen_size(_core.ext_capacity()) : safe::widen_size(core_type::internal_buffer_size());
+        const size_t grown = safe::scale_capacity(cur_cap, Growth, kMaxCap);
         const size_t target = detail::min_val<size_t>(detail::max_val(needed, grown), kMaxCap);
         const size_type new_cap = round_external_cap(target);
         Char* new_ptr = allocate_external(new_cap);
@@ -534,7 +563,7 @@ class small_string_buffer
         if (was_ext) {
             deallocate_external(_core.ext.ptr, _core.ext_capacity());
         }
-        _core.set_external(new_ptr, static_cast<size_type>(needed), new_cap);
+        _core.set_external(new_ptr, safe::narrow_or_trap<size_type>(needed), new_cap);
     }
 
     template <Need0 Term = Need0::Yes>
@@ -548,8 +577,9 @@ class small_string_buffer
     [[nodiscard, gnu::always_inline]] auto prepare_append(size_type count) -> Char* {
         if (_core.is_external()) {
             const size_type old_size = _core.ext.size;
-            if (_core.ext_capacity() - old_size >= count) [[likely]] {
-                _core.ext.size = old_size + count;
+            const size_t next_size = safe::checked_add_or_trap(old_size, count);
+            if (next_size <= _core.ext_capacity()) [[likely]] {
+                _core.ext.size = safe::narrow_or_trap<size_type>(next_size);
                 Char* dst = _core.ext.ptr + old_size;
                 if constexpr (NullTerminated) {
                     dst[count] = '\0';
@@ -558,8 +588,9 @@ class small_string_buffer
             }
         } else {
             const size_type old_size = _core.inl.size_and_flag;
-            if (core_type::internal_buffer_size() - old_size >= count) [[likely]] {
-                _core.inl.size_and_flag = static_cast<uint8_t>(old_size + count);
+            const size_t next_size = safe::checked_add_or_trap(old_size, count);
+            if (next_size <= core_type::internal_buffer_size()) [[likely]] {
+                _core.inl.size_and_flag = safe::narrow_or_trap<uint8_t>(next_size);
                 Char* dst = _core.inl.data + old_size;
                 if constexpr (NullTerminated) {
                     dst[count] = '\0';
@@ -569,7 +600,7 @@ class small_string_buffer
         }
         grow_for_append<Need0::No>(count);
         const size_type old_size = _core.ext.size;
-        _core.ext.size = old_size + count;
+        _core.ext.size = safe::checked_add_u32_or_trap(old_size, count);
         Char* dst = _core.ext.ptr + old_size;
         if constexpr (NullTerminated) {
             dst[count] = '\0';
@@ -585,7 +616,8 @@ class small_string_buffer
 #endif
         const bool was_ext = _core.is_external();
         const size_type old_cap = was_ext ? _core.ext_capacity() : core_type::internal_buffer_size();
-        const size_type old_size = was_ext ? _core.ext.size : static_cast<size_type>(_core.inl.size_and_flag);
+        const size_type inl_sz = _core.inl.size_and_flag;
+        const size_type old_size = was_ext ? _core.ext.size : inl_sz;
         if (new_cap > old_cap) [[likely]] {
             const size_type cap = round_external_cap(new_cap);
             Char* new_ptr = allocate_external(cap);
@@ -690,7 +722,7 @@ class small_string_buffer
 
     [[gnu::always_inline]] constexpr void init_from_bytes(const Char* s, size_t count) {
         if (count <= core_type::internal_buffer_size()) {
-            _core.set_internal_size(static_cast<size_type>(count));
+            _core.set_internal_size(safe::narrow_or_trap<size_type>(count));
             if (count > 0) [[likely]] {
                 std::memcpy(_core.inl.data, s, count);
             }
@@ -699,12 +731,12 @@ class small_string_buffer
         const size_type cap = round_external_cap(count);
         Char* p = allocate_external(cap);
         std::memcpy(p, s, count);
-        _core.set_external(p, static_cast<size_type>(count), cap);
+        _core.set_external(p, safe::narrow_or_trap<size_type>(count), cap);
     }
 
     [[gnu::always_inline]] constexpr void init_fill(size_t count, Char ch) {
         if (count <= core_type::internal_buffer_size()) {
-            _core.set_internal_size(static_cast<size_type>(count));
+            _core.set_internal_size(safe::narrow_or_trap<size_type>(count));
             if (count > 0) [[likely]] {
                 std::memset(_core.inl.data, ch, count);
             }
@@ -713,7 +745,7 @@ class small_string_buffer
         const size_type cap = round_external_cap(count);
         Char* p = allocate_external(cap);
         std::memset(p, ch, count);
-        _core.set_external(p, static_cast<size_type>(count), cap);
+        _core.set_external(p, safe::narrow_or_trap<size_type>(count), cap);
     }
 
     [[gnu::always_inline]] constexpr void init_copy_from(const small_string_buffer& other) {
@@ -728,10 +760,11 @@ class small_string_buffer
     [[gnu::always_inline]] void append_bytes(const Char* s, size_type add) {
         if (_core.is_external()) {
             const size_type old_size = _core.ext.size;
-            if (_core.ext_capacity() - old_size >= add) [[likely]] {
+            const size_t next_size = safe::checked_add_or_trap(old_size, add);
+            if (next_size <= _core.ext_capacity()) [[likely]] {
                 Char* dst = _core.ext.ptr + old_size;
                 std::memcpy(dst, s, add);
-                _core.ext.size = old_size + add;
+                _core.ext.size = safe::narrow_or_trap<size_type>(next_size);
                 if constexpr (NullTerminated) {
                     dst[add] = '\0';
                 }
@@ -739,10 +772,11 @@ class small_string_buffer
             }
         } else {
             const size_type old_size = _core.inl.size_and_flag;
-            if (core_type::internal_buffer_size() - old_size >= add) [[likely]] {
+            const size_t next_size = safe::checked_add_or_trap(old_size, add);
+            if (next_size <= core_type::internal_buffer_size()) [[likely]] {
                 Char* dst = _core.inl.data + old_size;
                 std::memcpy(dst, s, add);
-                _core.inl.size_and_flag = static_cast<uint8_t>(old_size + add);
+                _core.inl.size_and_flag = safe::narrow_or_trap<uint8_t>(next_size);
                 if constexpr (NullTerminated) {
                     dst[add] = '\0';
                 }
@@ -755,20 +789,20 @@ class small_string_buffer
     [[nodiscard, gnu::always_inline]] auto equals(const small_string_buffer& rhs) const noexcept -> bool {
         if constexpr (std::is_same_v<Traits, std::char_traits<Char>>) {
             const uint8_t tag_or = _core.bytes[15] | rhs._core.bytes[15];
-            if (static_cast<int8_t>(tag_or) >= 0) {
+            if ((tag_or & 0x80U) == 0U) {
                 const uint32_t sz = _core.inl.size_and_flag;
                 if (sz != rhs._core.inl.size_and_flag) {
                     return false;
                 }
                 if (sz <= 8U) {
-                    const uint64_t mask = (sz == 8U) ? ~uint64_t{0} : ((uint64_t{1} << (sz * 8U)) - 1U);
+                    const uint64_t mask = detail::kLowByteMask[sz];
                     return ((_core.words[0] ^ rhs._core.words[0]) & mask) == 0U;
                 }
-                const uint64_t mask1 = (uint64_t{1} << ((sz - 8U) * 8U)) - 1U;
+                const uint64_t mask1 = detail::kLowByteMask[sz & 7U];
                 return _core.words[0] == rhs._core.words[0] &&
                        ((_core.words[1] ^ rhs._core.words[1]) & mask1) == 0U;
             }
-            if ((_core.bytes[15] & rhs._core.bytes[15]) >= 0x80U) {
+            if (((_core.bytes[15] & rhs._core.bytes[15]) & 0x80U) != 0U) {
                 const size_type sz = _core.ext.size;
                 return sz == rhs._core.ext.size && (sz == 0 || std::memcmp(_core.ext.ptr, rhs._core.ext.ptr, sz) == 0);
             }
@@ -785,15 +819,16 @@ class small_string_buffer
           std::is_same_v<Traits, std::char_traits<Char>> &&
           (std::is_same_v<Char, char> || std::is_same_v<Char, unsigned char> || std::is_same_v<Char, char8_t>);
         if constexpr (kUnsignedByteOrdering) {
-            if (static_cast<int8_t>(_core.bytes[15] | rhs._core.bytes[15]) >= 0) {
+            if (((_core.bytes[15] | rhs._core.bytes[15]) & 0x80U) == 0U) {
                 const uint32_t lsz = _core.inl.size_and_flag;
                 const uint32_t rsz = rhs._core.inl.size_and_flag;
                 const uint32_t min_len = detail::min_val(lsz, rsz);
                 if (min_len > 0) {
                     const uint64_t lw0 = __builtin_bswap64(_core.words[0]);
                     const uint64_t rw0 = __builtin_bswap64(rhs._core.words[0]);
+                    const uint32_t shift_raw = detail::kCompareShift[min_len & 15U];
+                    const uint32_t shift = shift_raw & 63U;
                     if (min_len <= 8U) {
-                        const uint64_t shift = static_cast<uint64_t>(8U - min_len) * 8ULL;
                         const uint64_t lm = lw0 >> shift;
                         const uint64_t rm = rw0 >> shift;
                         if (lm != rm) {
@@ -804,7 +839,6 @@ class small_string_buffer
                     if (lw0 != rw0) {
                         return lw0 < rw0 ? -1 : 1;
                     }
-                    const uint64_t shift = static_cast<uint64_t>(16U - min_len) * 8ULL;
                     const uint64_t lm1 = __builtin_bswap64(_core.words[1]) >> shift;
                     const uint64_t rm1 = __builtin_bswap64(rhs._core.words[1]) >> shift;
                     if (lm1 != rm1) {

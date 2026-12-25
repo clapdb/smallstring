@@ -151,6 +151,15 @@ TEST_CASE("small_string (16B) / tiny_string (8B) exhaustive semantics") {
         CHECK(s == "helloxxxxx");
         CHECK(s.c_str()[10] == '\0');
 
+        // Unsigned-byte UTF-8 iterator construction must preserve high-bit bytes without trapping
+        const unsigned char utf8_bytes[] = {0xC3U, 0xA9U, 0xF0U, 0x9FU, 0x98U, 0x80U};
+        small::small_string utf8_s(utf8_bytes, utf8_bytes + sizeof(utf8_bytes));
+        CHECK(utf8_s.size() == sizeof(utf8_bytes));
+        CHECK(std::memcmp(utf8_s.data(), utf8_bytes, sizeof(utf8_bytes)) == 0);
+        small::tiny_string utf8_t(utf8_bytes, utf8_bytes + sizeof(utf8_bytes));
+        CHECK(utf8_t.size() == sizeof(utf8_bytes));
+        CHECK(std::memcmp(utf8_t.data(), utf8_bytes, sizeof(utf8_bytes)) == 0);
+
         // Self-aliased append across reallocation
         small::small_byte_string self("abcdefghij");  // 10B inline
         self.append(self.data(), self.size());         // 20B external!
@@ -833,4 +842,43 @@ TEST_CASE("basic_umbra_string_builder rejects size overflow and oversized reserv
 
     small::umbra_string_builder nul_bld;
     verify_builder_overflow(nul_bld);
+}
+
+TEST_CASE("safecpp arithmetic overflow regressions in small_string, tiny_string, and umbra_string") {
+    constexpr size_t kSizeMax = std::numeric_limits<size_t>::max();
+    std::pmr::monotonic_buffer_resource arena(4096);
+
+    // 1. basic_umbra_string::concat rejects lhs.size() + rhs.size() wraparound / > kMaxSize
+    {
+        const std::string_view huge_lhs("x", kSizeMax);
+        const std::string_view small_rhs("abcdefghij");
+        CHECK_THROWS_AS((void)small::umbra_byte_string::concat(huge_lhs, small_rhs, &arena), std::length_error);
+        CHECK_THROWS_AS((void)small::umbra_string::concat(huge_lhs, small_rhs, &arena), std::length_error);
+    }
+
+    // 2. basic_small_string::append(string_view, pos, count) rejects pos > size and handles pos + count wraparound
+    auto verify_string_overflow = [&]<typename S>() {
+        S s("hello");
+        std::string_view sv("world");
+        // pos=2, count=SIZE_MAX-1 wraps pos+count to 0 if added naively; must clamp to remaining ("rld")
+        s.append(sv, 2, kSizeMax - 1U);
+        CHECK(s == "hellorld");
+        CHECK_THROWS_AS((void)s.append(sv, 6, 1), std::out_of_range);
+
+        // copy(dest, count, pos) with pos + count wraparound must clamp to remaining bytes
+        char buf[16]{};
+        const size_t copied = s.copy(buf, kSizeMax - 1U, 3);
+        CHECK(copied == 5);
+        CHECK(std::string_view(buf, copied) == "lorld");
+
+        // replace with count2 overflowing old_size - count + count2 must throw length_error
+        CHECK_THROWS_AS((void)s.replace(1, 2, kSizeMax, 'z'), std::length_error);
+        CHECK_THROWS_AS((void)s.replace(1, 2, "z", kSizeMax), std::length_error);
+        CHECK(s == "hellorld");
+    };
+
+    verify_string_overflow.template operator()<small::small_string>();
+    verify_string_overflow.template operator()<small::small_byte_string>();
+    verify_string_overflow.template operator()<small::tiny_string>();
+    verify_string_overflow.template operator()<small::tiny_byte_string>();
 }

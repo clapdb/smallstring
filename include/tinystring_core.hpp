@@ -14,8 +14,6 @@
 
 #pragma once
 
-#pragma once
-
 // Internal header included by smallstring.hpp (also module-owned when SMALLSTRING_MODULE_INTERFACE is set).
 // Defines the 8-byte compact core/buffer (`tiny_malloc_core`, `tiny_pmr_core`, `tiny_string_buffer`).
 
@@ -115,7 +113,7 @@ struct tiny_malloc_core
      */
     union
     {
-        int64_t body;            ///< Raw 64-bit value for atomic operations and fast copying
+        uint64_t body;           ///< Raw 64-bit value for atomic operations and fast copying
         Char init_slice[8];      ///< Initialization helper: init[7]=0 makes empty string
         internal_core internal;  ///< Small string storage (embedded data + metadata)
         external_core external;  ///< Large string storage (pointer + metadata)
@@ -169,9 +167,9 @@ struct tiny_malloc_core
         return std::numeric_limits<size_type>::max() - median_long_buffer_header_size();
     }
 
-    constexpr static uint8_t kInterCore = static_cast<uint8_t>(CoreType::Internal);
-    constexpr static uint8_t kShortCore = static_cast<uint8_t>(CoreType::Short);
-    constexpr static uint8_t kLongCore = static_cast<uint8_t>(CoreType::Long);
+    constexpr static uint8_t kInterCore = std::to_underlying(CoreType::Internal);
+    constexpr static uint8_t kShortCore = std::to_underlying(CoreType::Short);
+    constexpr static uint8_t kLongCore = std::to_underlying(CoreType::Long);
 
     /**
      * @brief Returns current storage type
@@ -208,11 +206,9 @@ struct tiny_malloc_core
      * @note This is the actual usable space for string data
      */
     [[nodiscard, gnu::always_inline]] constexpr auto max_real_cap_from_buffer_header() const noexcept -> size_type {
-        if constexpr (NullTerminated) {
-            return capacity_from_buffer_header() - 1U - static_cast<size_type>(sizeof(struct capacity_and_size<size_type>));
-        } else {
-            return capacity_from_buffer_header() - static_cast<size_type>(sizeof(struct capacity_and_size<size_type>));
-        }
+        constexpr size_type kOverhead =
+          safe::narrow_or_trap<size_type>(sizeof(struct capacity_and_size<size_type>)) + (NullTerminated ? 1U : 0U);
+        return safe::checked_sub_u32_or_trap(capacity_from_buffer_header(), kOverhead);
     }
 
     /**
@@ -253,7 +249,9 @@ struct tiny_malloc_core
         Assert(capacity_from_buffer_header() > 256, "the capacity should be no more than 32");
         // Capacity check is done by caller in increase_size_and_idle_and_set_term
         // check the new_size is less than the capacity
-        return *(reinterpret_cast<size_type*>(external.c_str_ptr) - 1) += size_to_increase;
+        auto* sz_ptr = reinterpret_cast<size_type*>(external.c_str_ptr) - 1;
+        *sz_ptr = safe::checked_add_u32_or_trap(*sz_ptr, size_to_increase);
+        return *sz_ptr;
     }
 
     /**
@@ -270,7 +268,9 @@ struct tiny_malloc_core
         Assert(capacity_from_buffer_header() > 256, "the capacity should be more than 256");
         Assert(size_to_decrease <= size_from_buffer_header(),
                "the size to decrease should be less than the current size");
-        return *(reinterpret_cast<size_type*>(external.c_str_ptr) - 1) -= size_to_decrease;
+        auto* sz_ptr = reinterpret_cast<size_type*>(external.c_str_ptr) - 1;
+        *sz_ptr = safe::checked_sub_u32_or_trap(*sz_ptr, size_to_decrease);
+        return *sz_ptr;
     }
 
     /**
@@ -299,11 +299,10 @@ struct tiny_malloc_core
         Assert(external.idle.flag > 1, "the flag should be 10 / 11");
         Assert(capacity_from_buffer_header() > 256, "the capacity should be more than 256");
         auto [cap, size] = get_capacity_and_size_from_buffer_header();
-        if constexpr (NullTerminated) {
-            return cap - size - 1U - static_cast<size_type>(sizeof(struct capacity_and_size<size_type>));
-        } else {
-            return cap - size - static_cast<size_type>(sizeof(struct capacity_and_size<size_type>));
-        }
+        constexpr size_type kOverhead =
+          safe::narrow_or_trap<size_type>(sizeof(struct capacity_and_size<size_type>)) + (NullTerminated ? 1U : 0U);
+        const size_type real_cap = safe::checked_sub_u32_or_trap(cap, kOverhead);
+        return safe::checked_sub_u32_or_trap(real_cap, size);
     }
 
     /**
@@ -318,15 +317,13 @@ struct tiny_malloc_core
         auto flag = external.idle.flag;
         if (flag <= 1) [[likely]] {
             if (flag == 0) {
-                return internal_buffer_size() - internal.internal_size;
+                return safe::checked_sub_u32_or_trap(internal_buffer_size(), internal.internal_size);
             }
             Assert(external.cap_size.cap <= 32, "the cap should be no more than 32");
             Assert(external.cap_size.size <= 256, "the size should be no more than 256");
-            if constexpr (NullTerminated) {
-                return (external.cap_size.cap + 1U) * 8U - external.cap_size.size - 1U;
-            } else {
-                return (external.cap_size.cap + 1U) * 8U - external.cap_size.size;
-            }
+            const size_type cap_u32 = external.cap_size.cap;
+            const size_type short_cap = (cap_u32 + 1U) * 8U - (NullTerminated ? 1U : 0U);
+            return safe::checked_sub_u32_or_trap(short_cap, external.cap_size.size);
         }
         Assert(flag == kLongCore, "the flag should be 2 for long");
         return get_idle_capacity_from_buffer_header();
@@ -349,18 +346,11 @@ struct tiny_malloc_core
                 return internal_buffer_size();
             }
             // Short storage
-            if constexpr (NullTerminated) {
-                return (external.cap_size.cap + 1U) * 8U - 1U;
-            } else {
-                return (external.cap_size.cap + 1U) * 8U;
-            }
+            const size_type cap_u32 = external.cap_size.cap;
+            return (cap_u32 + 1U) * 8U - (NullTerminated ? 1U : 0U);
         }
         // Slow path: Median/Long require memory indirection
-        if constexpr (NullTerminated) {
-            return capacity_from_buffer_header() - 1U - static_cast<size_type>(sizeof(struct capacity_and_size<size_type>));
-        } else {
-            return capacity_from_buffer_header() - static_cast<size_type>(sizeof(struct capacity_and_size<size_type>));
-        }
+        return max_real_cap_from_buffer_header();
     }
 
     /**
@@ -403,7 +393,7 @@ struct tiny_malloc_core
             case 0: {
                 // Internal buffer, the size is stored in the internal_core
                 Assert(new_size <= internal_buffer_size(), "size exceeds internal buffer capacity");
-                internal.internal_size = static_cast<uint8_t>(new_size);
+                internal.internal_size = safe::narrow_or_trap<uint8_t>(new_size);
                 // set the terminator
                 if constexpr (NullTerminated) {
                     Assert(internal.internal_size < 7, "internal size exceeds limit");
@@ -415,7 +405,7 @@ struct tiny_malloc_core
                 // Short buffer, the size is stored in the external_core
                 Assert(new_size <= (external.cap_size.cap + 1UL) * 8UL - (NullTerminated ? 1UL : 0UL),
                        "the new size should be less than the max real capacity");
-                external.cap_size.size = static_cast<uint16_t>(new_size);
+                external.cap_size.size = safe::narrow_or_trap<uint16_t>(new_size);
                 if constexpr (NullTerminated) {
                     reinterpret_cast<Char*>(external.c_str_ptr)[new_size] = '\0';
                 }
@@ -444,21 +434,24 @@ struct tiny_malloc_core
         #pragma GCC diagnostic push
         #pragma GCC diagnostic ignored "-Wconversion"
         switch (flag) {
-            case 0:
-                Assert(internal.internal_size + size_to_increase <= internal_buffer_size(),
-                       "the new size should be less than the capacity");
-                internal.internal_size += size_to_increase;
+            case 0: {
+                const size_t next = safe::checked_add_or_trap(internal.internal_size, size_to_increase);
+                Assert(next <= internal_buffer_size(), "the new size should be less than the capacity");
+                internal.internal_size = safe::narrow_or_trap<uint8_t>(next & 0x3FU);
                 if constexpr (NullTerminated) {
                     internal.data[internal.internal_size] = '\0';
                 }
                 break;
-            case 1:
+            }
+            case 1: {
                 Assert(size_to_increase <= idle_capacity(), "the size to increase should be less than the idle size");
-                external.cap_size.size += size_to_increase;
+                const size_type next = safe::checked_add_u32_or_trap(external.cap_size.size, size_to_increase);
+                external.cap_size.size = safe::narrow_or_trap<uint16_t>(next & 0x1FFU);
                 if constexpr (NullTerminated) {
                     reinterpret_cast<Char*>(external.c_str_ptr)[external.cap_size.size] = '\0';
                 }
                 break;
+            }
             default: {
                 Assert(flag == kLongCore, "the flag should be 2 for long");
                 Assert(size_to_increase <= idle_capacity(), "the size to increase should be less than the idle size");
@@ -483,21 +476,25 @@ struct tiny_malloc_core
         #pragma GCC diagnostic ignored "-Wconversion"
         auto flag = external.idle.flag;
         switch (flag) {
-            case 0:
+            case 0: {
                 Assert(size_to_decrease <= internal.internal_size, "the size to decrease should be less than the size");
-                internal.internal_size -= size_to_decrease;
+                const size_type next = safe::checked_sub_u32_or_trap(internal.internal_size, size_to_decrease);
+                internal.internal_size = safe::narrow_or_trap<uint8_t>(next & 0x3FU);
                 if constexpr (NullTerminated) {
                     internal.data[internal.internal_size] = '\0';
                 }
                 break;
-            case 1:
+            }
+            case 1: {
                 Assert(size_to_decrease <= external.cap_size.size,
                        "the size to decrease should be less than the current size");
-                external.cap_size.size -= size_to_decrease;
+                const size_type next = safe::checked_sub_u32_or_trap(external.cap_size.size, size_to_decrease);
+                external.cap_size.size = safe::narrow_or_trap<uint16_t>(next & 0x1FFU);
                 if constexpr (NullTerminated) {
                     reinterpret_cast<Char*>(external.c_str_ptr)[external.cap_size.size] = '\0';
                 }
                 break;
+            }
             default: {
                 Assert(flag == kLongCore, "the flag should be 2 for long");
                 Assert(size_to_decrease <= size_from_buffer_header(),
@@ -518,22 +515,16 @@ struct tiny_malloc_core
             case 0:
                 return {.capacity = internal_buffer_size(), .size = internal.internal_size};
             case 1: {
-                if constexpr (NullTerminated) {
-                    return {.capacity = static_cast<uint32_t>((external.cap_size.cap + 1) * 8UL) - 1,
-                            .size = external.cap_size.size};
-                } else {
-                    return {.capacity = static_cast<uint32_t>((external.cap_size.cap + 1) * 8UL),
-                            .size = external.cap_size.size};
-                }
+                const uint32_t cap_u32 = external.cap_size.cap;
+                const uint32_t short_cap = (cap_u32 + 1U) * 8U - (NullTerminated ? 1U : 0U);
+                return {.capacity = short_cap, .size = external.cap_size.size};
             }
             default: {
                 auto [cap, size] = get_capacity_and_size_from_buffer_header();
-                size_type real_cap;
-                if constexpr (NullTerminated) {
-                    real_cap = cap - 1U - static_cast<size_type>(sizeof(struct capacity_and_size<size_type>));
-                } else {
-                    real_cap = cap - static_cast<size_type>(sizeof(struct capacity_and_size<size_type>));
-                }
+                constexpr size_type kOverhead =
+                  safe::narrow_or_trap<size_type>(sizeof(struct capacity_and_size<size_type>)) +
+                  (NullTerminated ? 1U : 0U);
+                const size_type real_cap = safe::checked_sub_u32_or_trap(cap, kOverhead);
                 return {.capacity = real_cap, .size = size};
             }
         }
@@ -552,7 +543,7 @@ struct tiny_malloc_core
         // Branchless select: flag == 0 means internal, otherwise external
         uintptr_t int_addr = reinterpret_cast<uintptr_t>(internal.data);
         uintptr_t ext_addr = reinterpret_cast<uintptr_t>(reinterpret_cast<Char*>(external.c_str_ptr));
-        uintptr_t mask = -uintptr_t(flag == 0);  // All 1s if internal, all 0s if external
+        uintptr_t mask = (flag == 0) ? ~uintptr_t{0} : uintptr_t{0};  // All 1s if internal, all 0s if external
         return reinterpret_cast<Char*>((int_addr & mask) | (ext_addr & ~mask));
     }
 
@@ -807,9 +798,10 @@ class tiny_string_buffer
                 } else {
                     buf = allocator_ptr->allocate(new_buffer_size);
                 }
+                const size_type short_cap_units = safe::checked_sub_u32_or_trap(type_and_size.buffer_size / 8U, 1U);
                 return {.c_str_ptr = reinterpret_cast<int64_t>(buf),
-                        .cap_size = {.cap = static_cast<uint8_t>(type_and_size.buffer_size / 8 - 1),
-                                     .size = static_cast<uint16_t>(old_str_size),
+                        .cap_size = {.cap = safe::narrow_or_trap<uint8_t>(short_cap_units & 0x1FU),
+                                     .size = safe::narrow_or_trap<uint16_t>(old_str_size),
                                      .flag = kIsShort}};
             }
             case CoreType::Long: {
@@ -837,10 +829,10 @@ class tiny_string_buffer
      * @return Maximum representable string size for CoreType::Long
      */
     [[nodiscard, gnu::always_inline]] consteval static inline auto max_aligned_long_buffer_size() noexcept -> size_t {
-        constexpr size_t kMaxAlignedBuffer = static_cast<size_t>(std::numeric_limits<size_type>::max() & ~size_type{7});
-        constexpr size_t kMaxAlignedByHeader =
-          kMaxAlignedBuffer - static_cast<size_t>(core_type::median_long_buffer_header_size());
-        constexpr size_t kMaxLongSize = static_cast<size_t>(core_type::max_long_buffer_size());
+        constexpr size_t kMaxAlignedBuffer = std::numeric_limits<size_type>::max() & ~size_type{7};
+        constexpr size_t kHeaderSize = core_type::median_long_buffer_header_size();
+        constexpr size_t kMaxAlignedByHeader = kMaxAlignedBuffer - kHeaderSize;
+        constexpr size_t kMaxLongSize = core_type::max_long_buffer_size();
         return kMaxAlignedByHeader < kMaxLongSize ? kMaxAlignedByHeader : kMaxLongSize;
     }
 
@@ -857,16 +849,20 @@ class tiny_string_buffer
         }
         if (size <= core_type::max_short_buffer_size()) [[likely]] {
             if constexpr (NullTerminated) {
-                return {.buffer_size = static_cast<size_type>(AlignUpTo<8>(size + 1)), .core_type = CoreType::Short};
+                return {.buffer_size =
+                          safe::narrow_or_trap<size_type>(AlignUpTo<8>(safe::checked_add_or_trap(size, size_t{1}))),
+                        .core_type = CoreType::Short};
             } else {
-                return {.buffer_size = static_cast<size_type>(AlignUpTo<8>(size)), .core_type = CoreType::Short};
+                return {.buffer_size = safe::narrow_or_trap<size_type>(AlignUpTo<8>(size)),
+                        .core_type = CoreType::Short};
             }
         }
         [[maybe_unused]] constexpr size_t kMaxAlignedLongSize = max_aligned_long_buffer_size();
         SMALLSTRING_CHECK(size <= kMaxAlignedLongSize);
-        const uint64_t aligned = AlignUpTo<8>(size + core_type::median_long_buffer_header_size());
+        constexpr size_t kHeaderSize = core_type::median_long_buffer_header_size();
+        const uint64_t aligned = AlignUpTo<8>(safe::checked_add_or_trap(size, kHeaderSize));
         SMALLSTRING_CHECK(aligned <= std::numeric_limits<size_type>::max());
-        return {.buffer_size = static_cast<size_type>(aligned), .core_type = CoreType::Long};
+        return {.buffer_size = safe::narrow_or_trap<size_type>(aligned), .core_type = CoreType::Long};
     }
 
     /**
@@ -881,9 +877,7 @@ class tiny_string_buffer
       -> buffer_type_and_size<size_type> {
         constexpr size_t kMaxAlignedLongSize = max_aligned_long_buffer_size();
         SMALLSTRING_CHECK(size <= kMaxAlignedLongSize);
-        const double grown_d = static_cast<double>(size) * static_cast<double>(growth);
-        const size_t grown =
-          (grown_d >= static_cast<double>(kMaxAlignedLongSize)) ? kMaxAlignedLongSize : static_cast<size_t>(grown_d);
+        const size_t grown = safe::scale_capacity(size, growth, kMaxAlignedLongSize);
         return calculate_new_buffer_size(grown < size ? size : grown);
     }
 
@@ -910,7 +904,7 @@ class tiny_string_buffer
         switch (type) {
             case CoreType::Internal:
                 _core.internal.flag = kIsInternal;
-                _core.internal.internal_size = static_cast<uint8_t>(size);
+                _core.internal.internal_size = safe::narrow_or_trap<uint8_t>(size);
                 if constexpr (NullTerminated) {
                     _core.internal.data[size] = '\0';
                 }
@@ -926,9 +920,10 @@ class tiny_string_buffer
                 if constexpr (NullTerminated) {
                     reinterpret_cast<Char*>(buf)[size] = '\0';
                 }
+                const size_type short_cap_units = safe::checked_sub_u32_or_trap(new_buffer_size / 8U, 1U);
                 _core.external = {.c_str_ptr = reinterpret_cast<int64_t>(buf),
-                                  .cap_size = {.cap = static_cast<uint8_t>(new_buffer_size / 8 - 1),
-                                               .size = static_cast<uint16_t>(size),
+                                  .cap_size = {.cap = safe::narrow_or_trap<uint8_t>(short_cap_units & 0x1FU),
+                                               .size = safe::narrow_or_trap<uint16_t>(size),
                                                .flag = kIsShort}};
                 break;
             }
@@ -965,7 +960,7 @@ class tiny_string_buffer
         Assert(new_string_size < core_type::max_long_buffer_size(),
                "the new_string_size should be less than the max value of size_type");
         auto cap_and_type = calculate_new_buffer_size(new_string_size);
-        initial_allocate(cap_and_type, static_cast<size_type>(new_string_size));
+        initial_allocate(cap_and_type, safe::narrow_or_trap<size_type>(new_string_size));
     }
 
     /**
@@ -977,13 +972,14 @@ class tiny_string_buffer
     template <Need0 Term = Need0::Yes>
     [[gnu::noinline]] void grow_for_append(size_type new_append_size) {
         auto old_size = size();
+        const size_t needed = safe::checked_add_or_trap(old_size, new_append_size);
         // if need allocate a new buffer, always an external buffer
         typename core_type::external_core new_external;
         if constexpr (core_type::use_std_allocator::value) {
             new_external =
-              allocate_new_external_buffer(calculate_new_buffer_size(old_size + new_append_size, Growth), old_size);
+              allocate_new_external_buffer(calculate_new_buffer_size(needed, Growth), old_size);
         } else {
-            new_external = allocate_new_external_buffer(calculate_new_buffer_size(old_size + new_append_size, Growth),
+            new_external = allocate_new_external_buffer(calculate_new_buffer_size(needed, Growth),
                                                         old_size, &_core.pmr_allocator);
         }
 
@@ -1037,9 +1033,11 @@ class tiny_string_buffer
         if (flag == kIsLong) {
             auto* head = reinterpret_cast<capacity_and_size<size_type>*>(_core.external.c_str_ptr) - 1;
             const size_type old_size = head->size;
-            const size_type max_cap = head->capacity - core_type::median_long_buffer_header_size();
-            if (max_cap - old_size >= count) [[likely]] {
-                head->size = old_size + count;
+            const size_type max_cap =
+              safe::checked_sub_u32_or_trap(head->capacity, core_type::median_long_buffer_header_size());
+            const size_t next_size = safe::checked_add_or_trap(old_size, count);
+            if (next_size <= max_cap) [[likely]] {
+                head->size = safe::narrow_or_trap<size_type>(next_size);
                 auto* dst = reinterpret_cast<Char*>(_core.external.c_str_ptr) + old_size;
                 if constexpr (NullTerminated) {
                     dst[count] = '\0';
@@ -1048,10 +1046,11 @@ class tiny_string_buffer
             }
         } else if (flag == kIsShort) {
             const size_type old_size = _core.external.cap_size.size;
-            const size_type max_cap =
-              static_cast<size_type>((_core.external.cap_size.cap + 1U) * 8U - (NullTerminated ? 1U : 0U));
-            if (max_cap - old_size >= count) [[likely]] {
-                _core.external.cap_size.size = static_cast<uint16_t>(old_size + count);
+            const size_type cap_u32 = _core.external.cap_size.cap;
+            const size_type max_cap = (cap_u32 + 1U) * 8U - (NullTerminated ? 1U : 0U);
+            const size_t next_size = safe::checked_add_or_trap(old_size, count);
+            if (next_size <= max_cap) [[likely]] {
+                _core.external.cap_size.size = safe::narrow_or_trap<uint16_t>(next_size & 0x1FFU);
                 auto* dst = reinterpret_cast<Char*>(_core.external.c_str_ptr) + old_size;
                 if constexpr (NullTerminated) {
                     dst[count] = '\0';
@@ -1060,8 +1059,9 @@ class tiny_string_buffer
             }
         } else {
             const size_type old_size = _core.internal.internal_size;
-            if (core_type::internal_buffer_size() - old_size >= count) [[likely]] {
-                _core.internal.internal_size = static_cast<uint8_t>(old_size + count);
+            const size_t next_size = safe::checked_add_or_trap(old_size, count);
+            if (next_size <= core_type::internal_buffer_size()) [[likely]] {
+                _core.internal.internal_size = safe::narrow_or_trap<uint8_t>(next_size & 0x3FU);
                 auto* dst = _core.internal.data + old_size;
                 if constexpr (NullTerminated) {
                     dst[count] = '\0';
@@ -1073,7 +1073,8 @@ class tiny_string_buffer
         // After grow_for_append, storage is guaranteed external (Short or Long) with sufficient capacity
         if (_core.external.idle.flag == kIsShort) {
             const size_type old_size = _core.external.cap_size.size;
-            _core.external.cap_size.size = static_cast<uint16_t>(old_size + count);
+            const size_type next_size = safe::checked_add_u32_or_trap(old_size, count);
+            _core.external.cap_size.size = safe::narrow_or_trap<uint16_t>(next_size & 0x1FFU);
             auto* dst = reinterpret_cast<Char*>(_core.external.c_str_ptr) + old_size;
             if constexpr (NullTerminated) {
                 dst[count] = '\0';
@@ -1082,7 +1083,7 @@ class tiny_string_buffer
         }
         auto* head = reinterpret_cast<capacity_and_size<size_type>*>(_core.external.c_str_ptr) - 1;
         const size_type old_size = head->size;
-        head->size = old_size + count;
+        head->size = safe::checked_add_u32_or_trap(old_size, count);
         auto* dst = reinterpret_cast<Char*>(_core.external.c_str_ptr) + old_size;
         if constexpr (NullTerminated) {
             dst[count] = '\0';
@@ -1237,7 +1238,7 @@ class tiny_string_buffer
         }
         #pragma GCC diagnostic push
         #pragma GCC diagnostic ignored "-Wconversion"
-        _core.internal.internal_size = static_cast<uint8_t>(count & 0x3FU);
+        _core.internal.internal_size = safe::narrow_or_trap<uint8_t>(count & 0x3FU);
         #pragma GCC diagnostic pop
         if constexpr (NullTerminated) {
             _core.internal.data[count] = '\0';
@@ -1314,8 +1315,8 @@ class tiny_string_buffer
                 if (sz == 0) {
                     return true;
                 }
-                const uint64_t mask = (uint64_t{1} << (sz * 8U)) - 1U;
-                return ((static_cast<uint64_t>(_core.body) ^ static_cast<uint64_t>(rhs._core.body)) & mask) == 0;
+                const uint64_t mask = detail::kLowByteMask[sz & 7U];
+                return ((_core.body ^ rhs._core.body) & mask) == 0;
             }
         }
 #endif

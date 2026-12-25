@@ -100,6 +100,36 @@ namespace small::safe {
 #endif
 }
 
+[[nodiscard, gnu::always_inline]] constexpr auto checked_add_u32(
+    std::uint32_t a, std::uint32_t b, std::uint32_t* out) noexcept -> bool {
+#if defined(SMALLSTRING_USE_SAFECPP)
+    return !safecpp::add_overflow(a, b, out);
+#elif defined(__GNUC__) || defined(__clang__)
+    return !__builtin_add_overflow(a, b, out);
+#else
+    if (b > (std::numeric_limits<std::uint32_t>::max)() - a) {
+        return false;
+    }
+    *out = a + b;
+    return true;
+#endif
+}
+
+[[nodiscard, gnu::always_inline]] constexpr auto checked_sub_u32(
+    std::uint32_t a, std::uint32_t b, std::uint32_t* out) noexcept -> bool {
+#if defined(SMALLSTRING_USE_SAFECPP)
+    return !safecpp::sub_overflow(a, b, out);
+#elif defined(__GNUC__) || defined(__clang__)
+    return !__builtin_sub_overflow(a, b, out);
+#else
+    if (b > a) {
+        return false;
+    }
+    *out = a - b;
+    return true;
+#endif
+}
+
 [[nodiscard, gnu::always_inline]] constexpr auto checked_add_u64(
     std::uint64_t a, std::uint64_t b, std::uint64_t* out) noexcept -> bool {
 #if defined(SMALLSTRING_USE_SAFECPP)
@@ -115,7 +145,22 @@ namespace small::safe {
 #endif
 }
 
-[[nodiscard, gnu::always_inline]] inline auto checked_add_or_trap(
+[[nodiscard, gnu::always_inline]] constexpr auto checked_sub_u64(
+    std::uint64_t a, std::uint64_t b, std::uint64_t* out) noexcept -> bool {
+#if defined(SMALLSTRING_USE_SAFECPP)
+    return !safecpp::sub_overflow(a, b, out);
+#elif defined(__GNUC__) || defined(__clang__)
+    return !__builtin_sub_overflow(a, b, out);
+#else
+    if (b > a) {
+        return false;
+    }
+    *out = a - b;
+    return true;
+#endif
+}
+
+[[nodiscard, gnu::always_inline]] constexpr auto checked_add_or_trap(
     std::size_t a, std::size_t b) noexcept -> std::size_t {
     std::size_t out = 0;
     if (!checked_add_size(a, b, &out)) [[unlikely]] {
@@ -124,7 +169,7 @@ namespace small::safe {
     return out;
 }
 
-[[nodiscard, gnu::always_inline]] inline auto checked_sub_or_trap(
+[[nodiscard, gnu::always_inline]] constexpr auto checked_sub_or_trap(
     std::size_t a, std::size_t b) noexcept -> std::size_t {
     std::size_t out = 0;
     if (!checked_sub_size(a, b, &out)) [[unlikely]] {
@@ -133,13 +178,41 @@ namespace small::safe {
     return out;
 }
 
-[[nodiscard, gnu::always_inline]] inline auto checked_mul_or_trap(
+[[nodiscard, gnu::always_inline]] constexpr auto checked_mul_or_trap(
     std::size_t a, std::size_t b) noexcept -> std::size_t {
     std::size_t out = 0;
     if (!checked_mul_size(a, b, &out)) [[unlikely]] {
         trap();
     }
     return out;
+}
+
+[[nodiscard, gnu::always_inline]] constexpr auto checked_add_u32_or_trap(
+    std::uint32_t a, std::uint32_t b) noexcept -> std::uint32_t {
+    std::uint32_t out = 0;
+    if (!checked_add_u32(a, b, &out)) [[unlikely]] {
+        trap();
+    }
+    return out;
+}
+
+[[nodiscard, gnu::always_inline]] constexpr auto checked_sub_u32_or_trap(
+    std::uint32_t a, std::uint32_t b) noexcept -> std::uint32_t {
+    std::uint32_t out = 0;
+    if (!checked_sub_u32(a, b, &out)) [[unlikely]] {
+        trap();
+    }
+    return out;
+}
+
+template <typename T>
+[[nodiscard, gnu::always_inline]] constexpr auto checked_ptr_diff(
+    const T* last, const T* first) noexcept -> std::size_t {
+    const std::ptrdiff_t diff = last - first;
+    if (diff < 0) [[unlikely]] {
+        trap();
+    }
+    return static_cast<std::size_t>(diff);
 }
 
 [[nodiscard, gnu::always_inline]] inline auto checked_alloc(void* ptr) noexcept -> void* {

@@ -157,7 +157,10 @@ class basic_umbra_string
         if (count > kMaxSize) [[unlikely]] {
             throw_length_error();
         }
-        const size_t bytes = count + (NullTerminated ? 1U : 0U);
+        size_t bytes = 0;
+        if (!safe::checked_add_size(count, size_t{NullTerminated ? 1U : 0U}, &bytes)) [[unlikely]] {
+            throw_length_error();
+        }
         // Guard against libstdc++'s returns_nonnull attribute on memory_resource::allocate
         // eliding the null check when a custom Arena resource returns nullptr on OOM.
         void* volatile raw = mr->allocate(bytes, alignof(Char));
@@ -400,7 +403,10 @@ class basic_umbra_string
     [[nodiscard]] static auto concat(std::basic_string_view<Char, Traits> lhs,
                                      std::basic_string_view<Char, Traits> rhs, std::pmr::memory_resource* mr)
       -> basic_umbra_string {
-        const size_t total = lhs.size() + rhs.size();
+        size_t total = 0;
+        if (!safe::checked_add_size(lhs.size(), rhs.size(), &total) || total > kMaxSize) [[unlikely]] {
+            throw_length_error();
+        }
         return create_and_overwrite(total, mr, [&](Char* dst, size_t) {
             if (!lhs.empty()) {
                 std::memcpy(dst, lhs.data(), lhs.size());
@@ -482,7 +488,9 @@ class basic_umbra_string
     }
 
     [[nodiscard, gnu::always_inline]] auto front() const noexcept -> const_reference { return data()[0]; }
-    [[nodiscard, gnu::always_inline]] auto back() const noexcept -> const_reference { return data()[_u.raw.size - 1U]; }
+    [[nodiscard, gnu::always_inline]] auto back() const noexcept -> const_reference {
+        return data()[safe::checked_sub_u32_or_trap(_u.raw.size, 1U)];
+    }
     [[nodiscard, gnu::always_inline]] auto begin() const noexcept -> const_iterator { return data(); }
     [[nodiscard, gnu::always_inline]] auto cbegin() const noexcept -> const_iterator { return data(); }
     [[nodiscard, gnu::always_inline]] auto end() const noexcept -> const_iterator { return data() + _u.raw.size; }
@@ -726,10 +734,16 @@ class basic_umbra_string_builder
     using string_type = basic_umbra_string<Char, Traits, NullTerminated>;
 
     explicit basic_umbra_string_builder(std::pmr::memory_resource* scratch = std::pmr::get_default_resource()) noexcept
-        : _mr(scratch) {}
+        : _mr(scratch), _ext(nullptr), _size(0), _cap(kStackCap) {}
 
     template <umbra_arena_like Arena>
-    explicit basic_umbra_string_builder(Arena& arena) noexcept : _mr(arena.get_memory_resource()) {}
+    explicit basic_umbra_string_builder(Arena& arena) noexcept {
+        _mr = nullptr;
+        _ext = nullptr;
+        _size = 0;
+        _cap = kStackCap;
+        _mr = arena.get_memory_resource();
+    }
 
     ~basic_umbra_string_builder() noexcept {
         if (_ext != nullptr) {
@@ -767,12 +781,12 @@ class basic_umbra_string_builder
         }
         const auto base_addr = reinterpret_cast<std::uintptr_t>(cur_buf());
         const auto source_addr = reinterpret_cast<std::uintptr_t>(s);
-        const auto offset = source_addr - base_addr;
-        const bool aliased = source_addr >= base_addr && offset < _size * sizeof(Char);
-        ensure(count);
+        size_t offset = 0;
+        const bool aliased = safe::checked_sub_size(source_addr, base_addr, &offset) && offset < _size * sizeof(Char);
+        const size_t next_size = ensure(count);
         const Char* src = aliased ? (cur_buf() + static_cast<size_t>(offset / sizeof(Char))) : s;
         std::memmove(cur_buf() + _size, src, count * sizeof(Char));
-        _size += count;
+        _size = next_size;
         return *this;
     }
 
@@ -780,15 +794,16 @@ class basic_umbra_string_builder
         if (count == 0) {
             return *this;
         }
-        ensure(count);
+        const size_t next_size = ensure(count);
         std::memset(cur_buf() + _size, ch, count);
-        _size += count;
+        _size = next_size;
         return *this;
     }
 
     void push_back(Char ch) {
-        ensure(1U);
-        cur_buf()[_size++] = ch;
+        const size_t next_size = ensure(1U);
+        cur_buf()[_size] = ch;
+        _size = next_size;
     }
 
     /// Materialize accumulated bytes into an immutable 16B Umbra string backed by `mr` (or inline if <= 12B).
@@ -810,17 +825,21 @@ class basic_umbra_string_builder
 
     [[nodiscard]] auto cur_buf() noexcept -> Char* { return _ext != nullptr ? _ext : _inline; }
 
-    void ensure(size_t add) {
+    [[nodiscard]] auto ensure(size_t add) -> size_t {
         constexpr size_t kMaxSize = static_cast<size_t>(string_type::kMaxSize);
-        if (add > kMaxSize - _size) [[unlikely]] {
+        size_t needed = 0;
+        if (!safe::checked_add_size(_size, add, &needed) || needed > kMaxSize) [[unlikely]] {
             throw_length_error();
         }
-        if (_cap - _size >= add) [[likely]] {
-            return;
+        if (needed <= _cap) [[likely]] {
+            return needed;
         }
-        const size_t needed = _size + add;
-        const size_t doubled = _cap <= (kMaxSize / 2U) ? (_cap * 2U) : kMaxSize;
+        size_t doubled = kMaxSize;
+        if (!safe::checked_mul_size(_cap, size_t{2}, &doubled) || doubled > kMaxSize) {
+            doubled = kMaxSize;
+        }
         grow_to(needed > doubled ? needed : doubled);
+        return needed;
     }
 
     [[gnu::noinline]] void grow_to(size_t new_cap) {

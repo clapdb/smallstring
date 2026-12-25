@@ -75,9 +75,13 @@ constexpr auto copy_range(InputIt first, InputIt last, OutputIt out) -> OutputIt
         return out + n;
     }
     using OutVal = std::remove_reference_t<decltype(*out)>;
+    using InVal = std::remove_cvref_t<decltype(*first)>;
     for (; first != last; ++first, ++out) {
-        if constexpr (std::is_same_v<std::remove_cvref_t<decltype(*first)>, OutVal>) {
+        if constexpr (std::is_same_v<InVal, OutVal>) {
             *out = *first;
+        } else if constexpr (std::is_same_v<OutVal, char> && sizeof(InVal) == 1 && std::is_integral_v<InVal>) {
+            const int byte_val = *first;
+            *out = std::char_traits<char>::to_char_type(byte_val);
         } else {
             *out = safe::narrow_or_trap<OutVal>(*first);
         }

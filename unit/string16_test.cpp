@@ -151,6 +151,15 @@ TEST_CASE("small_string (16B) / tiny_string (8B) exhaustive semantics") {
         CHECK(s == "helloxxxxx");
         CHECK(s.c_str()[10] == '\0');
 
+        // Unsigned-byte UTF-8 iterator construction must preserve high-bit bytes without trapping
+        const unsigned char utf8_bytes[] = {0xC3U, 0xA9U, 0xF0U, 0x9FU, 0x98U, 0x80U};
+        small::small_string utf8_s(utf8_bytes, utf8_bytes + sizeof(utf8_bytes));
+        CHECK(utf8_s.size() == sizeof(utf8_bytes));
+        CHECK(std::memcmp(utf8_s.data(), utf8_bytes, sizeof(utf8_bytes)) == 0);
+        small::tiny_string utf8_t(utf8_bytes, utf8_bytes + sizeof(utf8_bytes));
+        CHECK(utf8_t.size() == sizeof(utf8_bytes));
+        CHECK(std::memcmp(utf8_t.data(), utf8_bytes, sizeof(utf8_bytes)) == 0);
+
         // Self-aliased append across reallocation
         small::small_byte_string self("abcdefghij");  // 10B inline
         self.append(self.data(), self.size());         // 20B external!

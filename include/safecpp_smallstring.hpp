@@ -246,7 +246,7 @@ template <typename To, typename From>
 
 [[nodiscard, gnu::always_inline]] constexpr auto scale_capacity(
     std::size_t size, float growth, std::size_t max_cap) noexcept -> std::size_t {
-    if (size >= max_cap || growth <= 1.0F) {
+    if (size >= max_cap || !(growth > 1.0F)) {
         return size < max_cap ? size : max_cap;
     }
     if (growth == 1.5F) {
@@ -263,35 +263,32 @@ template <typename To, typename From>
         }
         return out;
     }
-    const double g = growth;
-    const double scaled_growth = g * 256.0;
-    if (scaled_growth >= 65536.0) {
+    std::uint32_t sz32 = 0;
+    std::uint32_t max32 = 0;
+    if (!try_narrow<std::uint32_t>(size, &sz32) || !try_narrow<std::uint32_t>(max_cap, &max32)) {
         return max_cap;
     }
-    std::uint32_t lo = 256U;
-    std::uint32_t hi = 65536U;
-    for (std::uint32_t step = 0U; step < 16U; ++step) {
+    const double d_size = sz32;
+    const double d_max = max32;
+    const double g = growth;
+    const double target = d_size * g;
+    if (!(target < d_max)) {
+        return max_cap;
+    }
+    std::uint32_t lo = sz32;
+    std::uint32_t hi = max32;
+    while (lo < hi) {
         const std::uint32_t diff = checked_sub_u32_or_trap(hi, lo);
-        const std::uint32_t half = checked_add_u32_or_trap(diff, 1U) >> 1U;
+        const std::uint32_t half = checked_add_u32_or_trap(diff >> 1U, diff & 1U);
         const std::uint32_t mid = checked_add_u32_or_trap(lo, half);
         const double d_mid = mid;
-        if (d_mid <= scaled_growth) {
+        if (d_mid <= target) {
             lo = mid;
         } else {
             hi = checked_sub_u32_or_trap(mid, 1U);
         }
     }
-    const std::size_t factor = lo;
-    const std::size_t q = size >> 8U;
-    const std::size_t r = size & 255U;
-    std::size_t hi_part = 0;
-    std::size_t lo_part = 0;
-    std::size_t total = max_cap;
-    if (!checked_mul_size(q, factor, &hi_part) || !checked_mul_size(r, factor, &lo_part) ||
-        !checked_add_size(hi_part, lo_part >> 8U, &total) || total > max_cap) {
-        return max_cap;
-    }
-    return total < size ? size : total;
+    return lo;
 }
 
 template <typename T>

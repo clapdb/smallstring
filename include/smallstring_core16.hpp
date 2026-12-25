@@ -82,6 +82,8 @@ constexpr auto copy_range(InputIt first, InputIt last, OutputIt out) -> OutputIt
         } else if constexpr (std::is_same_v<OutVal, char> && sizeof(InVal) == 1 && std::is_integral_v<InVal>) {
             const int byte_val = *first;
             *out = std::char_traits<char>::to_char_type(byte_val);
+        } else if constexpr (std::is_same_v<InVal, char> && sizeof(OutVal) == 1 && std::is_unsigned_v<OutVal>) {
+            *out = safe::narrow_or_trap<OutVal>(std::char_traits<char>::to_int_type(*first));
         } else {
             *out = safe::narrow_or_trap<OutVal>(*first);
         }

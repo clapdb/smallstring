@@ -384,5 +384,15 @@ TEST_CASE("calculate_new_buffer_size long buffer alignment clamping") {
         const auto g_byte = ProbeByte::calculate_new_buffer_size(1500000000UL, 3.0F);
         CHECK(g_byte.core_type == small::CoreType::Short);
         CHECK(g_byte.buffer_size == ProbeByte::max_aligned_long_buffer_size());
+
+        // Custom large growth factor (>= 256.0F) must scale size * growth, not jump straight to max_cap
+        const auto g_large = ProbeNul::calculate_new_buffer_size(14UL, 256.0F);
+        CHECK(g_large.buffer_size >= 3584U);
+        CHECK(g_large.buffer_size <= 3600U);
+
+        // Fractional growth factor just above 1.0F (e.g. 1.001F) must preserve geometric growth
+        const auto g_frac = ProbeNul::calculate_new_buffer_size(10000UL, 1.001F);
+        CHECK(g_frac.buffer_size >= 10010U);
+        CHECK(g_frac.buffer_size <= 10024U);
     }
 }

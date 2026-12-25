@@ -781,7 +781,10 @@ class small_string_buffer
     }
 
     [[nodiscard, gnu::always_inline]] auto compare(const small_string_buffer& rhs) const noexcept -> int {
-        if constexpr (std::is_same_v<Traits, std::char_traits<Char>>) {
+        constexpr bool kUnsignedByteOrdering =
+          std::is_same_v<Traits, std::char_traits<Char>> &&
+          (std::is_same_v<Char, char> || std::is_same_v<Char, unsigned char> || std::is_same_v<Char, char8_t>);
+        if constexpr (kUnsignedByteOrdering) {
             if (static_cast<int8_t>(_core.bytes[15] | rhs._core.bytes[15]) >= 0) {
                 const uint32_t lsz = _core.inl.size_and_flag;
                 const uint32_t rsz = rhs._core.inl.size_and_flag;

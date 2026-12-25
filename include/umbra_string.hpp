@@ -106,6 +106,10 @@ class basic_umbra_string
     static constexpr size_type kMaxSize = std::numeric_limits<uint32_t>::max() - (NullTerminated ? 1U : 0U);
 
    private:
+    static constexpr bool kUnsignedByteOrdering =
+      std::is_same_v<Traits, std::char_traits<Char> > &&
+      (std::is_same_v<Char, char> || std::is_same_v<Char, unsigned char> || std::is_same_v<Char, char8_t>);
+
     struct inline_repr
     {
         uint32_t size;
@@ -598,7 +602,7 @@ class basic_umbra_string
     }
 
     [[nodiscard, gnu::always_inline]] auto compare(const basic_umbra_string& rhs) const noexcept -> int {
-        if constexpr (std::is_same_v<Traits, std::char_traits<Char>>) {
+        if constexpr (kUnsignedByteOrdering) {
             // Unconditional big-endian 4-byte aligned prefix comparison: exact for ALL strings
             // (including short/empty strings and embedded NULs) because inline unused bytes are zero-padded.
             const uint32_t lp = __builtin_bswap32(_u.raw.prefix_u32);
@@ -631,12 +635,13 @@ class basic_umbra_string
         return view().compare(rhs.view());
     }
 
-    /// Prefix-accelerated compare against string_view: NEVER dereferences external pointer when first 1..4 bytes differ!
+    /// Prefix-accelerated compare against string_view: NEVER dereferences external pointer when first 1..4 bytes
+    /// differ!
     [[nodiscard, gnu::always_inline]] auto compare(std::basic_string_view<Char, Traits> rhs) const noexcept -> int {
         const size_t ls = _u.raw.size;
         const size_t rs = rhs.size();
         const size_t min_len = ls < rs ? ls : rs;
-        if constexpr (std::is_same_v<Traits, std::char_traits<Char>>) {
+        if constexpr (kUnsignedByteOrdering) {
             if (min_len == 0U) {
                 return ls < rs ? -1 : (ls > rs ? 1 : 0);
             }
@@ -738,6 +743,9 @@ class basic_umbra_string_builder
     auto operator=(basic_umbra_string_builder&&) -> basic_umbra_string_builder& = delete;
 
     void reserve(size_t new_cap) {
+        if (new_cap > static_cast<size_t>(string_type::kMaxSize)) [[unlikely]] {
+            throw_length_error();
+        }
         if (new_cap <= _cap) {
             return;
         }
@@ -796,14 +804,22 @@ class basic_umbra_string_builder
    private:
     static constexpr size_t kStackCap = 64U;
 
+    [[noreturn, gnu::noinline]] static void throw_length_error() {
+        SMALLSTRING_THROW_LENGTH_ERROR("basic_umbra_string_builder exceeds max size");
+    }
+
     [[nodiscard]] auto cur_buf() noexcept -> Char* { return _ext != nullptr ? _ext : _inline; }
 
     void ensure(size_t add) {
+        constexpr size_t kMaxSize = static_cast<size_t>(string_type::kMaxSize);
+        if (add > kMaxSize - _size) [[unlikely]] {
+            throw_length_error();
+        }
         if (_cap - _size >= add) [[likely]] {
             return;
         }
         const size_t needed = _size + add;
-        const size_t doubled = _cap * 2U;
+        const size_t doubled = _cap <= (kMaxSize / 2U) ? (_cap * 2U) : kMaxSize;
         grow_to(needed > doubled ? needed : doubled);
     }
 

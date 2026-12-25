@@ -1,7 +1,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory_resource>
 #include <sstream>
@@ -725,4 +727,110 @@ TEST_CASE("custom character traits honored across small_string (16B) and tiny_st
     CHECK(u1.compare(u2) == 0);
     CHECK(u3 == u4);
     CHECK(u3.compare(u4) == 0);
+}
+
+TEST_CASE("signed char ordering respects signed char_traits in basic_small_string and basic_umbra_string") {
+    using signed_small_string = small::basic_small_string<signed char>;
+    using signed_small_byte_string =
+      small::basic_small_string<signed char, small::small_string_buffer, small::malloc_core,
+                                std::char_traits<signed char>, std::allocator<signed char>, false>;
+    using signed_sv = std::basic_string_view<signed char>;
+
+    const signed char neg_one[] = {static_cast<signed char>(-1)};
+    const signed char pos_one[] = {static_cast<signed char>(1)};
+    const signed_sv sv_neg(neg_one, 1);
+    const signed_sv sv_pos(pos_one, 1);
+    REQUIRE(sv_neg < sv_pos);
+    REQUIRE(sv_neg.compare(sv_pos) < 0);
+
+    // Inline small_string<signed char> and after reserve(100) (external storage) must agree with string_view
+    auto check_signed_small = [&](auto s_neg, auto s_pos) {
+        CHECK(s_neg.compare(s_pos) < 0);
+        CHECK(s_pos.compare(s_neg) > 0);
+        CHECK(s_neg < s_pos);
+        CHECK((s_neg <=> s_pos) == std::strong_ordering::less);
+        CHECK((s_neg <=> sv_pos) == std::strong_ordering::less);
+        CHECK(s_neg.view().compare(s_pos.view()) < 0);
+
+        s_neg.reserve(100);
+        CHECK(s_neg.compare(s_pos) < 0);
+        CHECK(s_pos.compare(s_neg) > 0);
+        CHECK(s_neg < s_pos);
+        CHECK((s_neg <=> s_pos) == std::strong_ordering::less);
+
+        s_pos.reserve(100);
+        CHECK(s_neg.compare(s_pos) < 0);
+        CHECK(s_pos.compare(s_neg) > 0);
+        CHECK(s_neg < s_pos);
+        CHECK((s_neg <=> s_pos) == std::strong_ordering::less);
+    };
+
+    check_signed_small(signed_small_string(neg_one, 1), signed_small_string(pos_one, 1));
+    check_signed_small(signed_small_byte_string(neg_one, 1), signed_small_byte_string(pos_one, 1));
+
+    // basic_umbra_string<signed char>: inline, external differing in prefix, and external differing in tail
+    std::pmr::monotonic_buffer_resource arena(4096);
+    using signed_umbra = small::basic_umbra_string<signed char, std::char_traits<signed char>, false>;
+
+    signed_umbra u_inl_neg(neg_one, 1, &arena);
+    signed_umbra u_inl_pos(pos_one, 1, &arena);
+    CHECK(u_inl_neg.is_inline());
+    CHECK(u_inl_pos.is_inline());
+    CHECK(u_inl_neg.compare(u_inl_pos) < 0);
+    CHECK(u_inl_pos.compare(u_inl_neg) > 0);
+    CHECK(u_inl_neg < u_inl_pos);
+    CHECK((u_inl_neg <=> u_inl_pos) == std::strong_ordering::less);
+    CHECK(u_inl_neg.compare(sv_pos) < 0);
+    CHECK((u_inl_neg <=> sv_pos) == std::strong_ordering::less);
+
+    // External (> 12B) differing in prefix byte 0: -1 vs +1
+    signed char ext_prefix_neg[16]{};
+    signed char ext_prefix_pos[16]{};
+    ext_prefix_neg[0] = static_cast<signed char>(-1);
+    ext_prefix_pos[0] = static_cast<signed char>(1);
+    signed_umbra u_ext_neg(ext_prefix_neg, 16, &arena);
+    signed_umbra u_ext_pos(ext_prefix_pos, 16, &arena);
+    CHECK(u_ext_neg.is_external());
+    CHECK(u_ext_pos.is_external());
+    CHECK(u_ext_neg.compare(u_ext_pos) < 0);
+    CHECK(u_ext_neg < u_ext_pos);
+    CHECK((u_ext_neg <=> u_ext_pos) == std::strong_ordering::less);
+    CHECK(u_ext_neg.compare(signed_sv(ext_prefix_pos, 16)) < 0);
+    CHECK((u_ext_neg <=> signed_sv(ext_prefix_pos, 16)) == std::strong_ordering::less);
+
+    // External (> 12B) with equal 4B prefix and -1 vs +1 in tail
+    signed char ext_tail_neg[16]{1, 2, 3, 4, 5, static_cast<signed char>(-1)};
+    signed char ext_tail_pos[16]{1, 2, 3, 4, 5, static_cast<signed char>(1)};
+    signed_umbra u_tail_neg(ext_tail_neg, 16, &arena);
+    signed_umbra u_tail_pos(ext_tail_pos, 16, &arena);
+    CHECK(u_tail_neg.compare(u_tail_pos) < 0);
+    CHECK(u_tail_neg < u_tail_pos);
+    CHECK((u_tail_neg <=> u_tail_pos) == std::strong_ordering::less);
+    CHECK(u_tail_neg.compare(signed_sv(ext_tail_pos, 16)) < 0);
+    CHECK((u_tail_neg <=> signed_sv(ext_tail_pos, 16)) == std::strong_ordering::less);
+}
+
+TEST_CASE("basic_umbra_string_builder rejects size overflow and oversized reserve") {
+    auto verify_builder_overflow = [](auto& b) {
+        using string_type = typename std::remove_reference_t<decltype(b)>::string_type;
+        constexpr size_t kMaxSize = static_cast<size_t>(string_type::kMaxSize);
+        constexpr size_t kSizeMax = std::numeric_limits<size_t>::max();
+
+        b.push_back('a');
+        CHECK_THROWS_AS((void)b.append(kSizeMax, 'x'), std::length_error);
+        CHECK_THROWS_AS((void)b.append(kMaxSize, 'x'), std::length_error);
+        CHECK_THROWS_AS((void)b.append("x", kSizeMax), std::length_error);
+        CHECK_THROWS_AS(b.reserve(kMaxSize + 1U), std::length_error);
+        CHECK_THROWS_AS(b.reserve(kSizeMax), std::length_error);
+
+        // Builder remains intact with original content after rejected oversized operations
+        CHECK(b.size() == 1);
+        CHECK(std::string_view(b.data(), b.size()) == "a");
+    };
+
+    small::umbra_byte_string_builder byte_bld;
+    verify_builder_overflow(byte_bld);
+
+    small::umbra_string_builder nul_bld;
+    verify_builder_overflow(nul_bld);
 }

@@ -5,12 +5,13 @@ Runs two mandatory static gates over all unit and regression translation units
 recorded in a Clang compile_commands.json:
 
 1. Lifetime & definite-initialization gate via `safecpp check --checks cfg,init`.
-2. Integer arithmetic / overflow / sign / address gate via `safecpp_plugin.so`:
+2. Integer arithmetic / overflow / sign / address / cast-style gate via `safecpp_plugin.so`:
    - safecpp-integer-arithmetic
    - safecpp-overflow-result
    - safecpp-mixed-sign-compare
    - safecpp-address-addition
    - safecpp-u64-to-i64
+   - safecpp-explicit-cast-style
 
 Any finding in smallstring's `include/` directory (or any compilation/plugin
 failure) fails the gate with a non-zero exit code.
@@ -33,6 +34,7 @@ ARITHMETIC_PLUGINS = (
     "safecpp-mixed-sign-compare",
     "safecpp-address-addition",
     "safecpp-u64-to-i64",
+    "safecpp-explicit-cast-style",
 )
 
 
@@ -143,7 +145,7 @@ def run_arithmetic_gate(args: argparse.Namespace, sources: list[Path]) -> int:
     entries = load_compile_entries(args.build_dir.resolve(), {p.resolve() for p in sources})
 
     print(
-        f"[safecpp-gate] Running arithmetic/overflow/sign plugins ({', '.join(ARITHMETIC_PLUGINS)}) "
+        f"[safecpp-gate] Running static analysis plugins ({', '.join(ARITHMETIC_PLUGINS)}) "
         f"on {len(entries)} TUs...",
         flush=True,
     )
@@ -178,7 +180,7 @@ def run_arithmetic_gate(args: argparse.Namespace, sources: list[Path]) -> int:
 
     if all_findings:
         print(
-            f"[safecpp-gate] FAILED: {len(all_findings)} arithmetic/overflow/sign finding(s) in include/:",
+            f"[safecpp-gate] FAILED: {len(all_findings)} static plugin finding(s) in include/:",
             file=sys.stderr,
         )
         for line in sorted(all_findings):

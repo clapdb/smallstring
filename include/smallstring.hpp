@@ -112,10 +112,11 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     constexpr basic_small_string(initialized_later /*unused*/, size_t new_string_size,
                                  const Allocator& allocator = Allocator())
         : buffer_type(allocator) {
-        Assert((static_cast<uint64_t>(static_cast<size_type>(new_string_size)) +
-                Core<Char, NullTerminated>::median_long_buffer_header_size()) <= std::numeric_limits<size_type>::max(),
+        const size_type sz = safe::narrow_or_trap<size_type>(new_string_size);
+        Assert(safe::checked_add_or_trap(sz, Core<Char, NullTerminated>::median_long_buffer_header_size()) <=
+                 std::numeric_limits<size_type>::max(),
                "the new_string_size should be less than the max value of size_type");
-        buffer_type::initial_allocate(static_cast<size_type>(new_string_size));
+        buffer_type::initial_allocate(sz);
     }
 
     /**
@@ -129,7 +130,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
                                  size_t new_string_size, const Allocator& allocator = Allocator())
         : buffer_type(allocator) {
         Assert(new_string_size <= std::numeric_limits<size_type>::max(), "new_string_size exceeds size_type maximum");
-        buffer_type::initial_allocate(type_and_size, static_cast<size_type>(new_string_size));
+        buffer_type::initial_allocate(type_and_size, safe::narrow_or_trap<size_type>(new_string_size));
     }
 
     /**
@@ -273,7 +274,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     constexpr basic_small_string(InputIt first, InputIt last, [[maybe_unused]] const Allocator& allocator = Allocator())
         : basic_small_string(initialized_later{}, [&] {
               if constexpr (std::forward_iterator<InputIt>) {
-                  return static_cast<size_type>(std::distance(first, last));
+                  return safe::narrow_or_trap<size_type>(std::distance(first, last));
               } else {
                   return size_type{0};
               }
@@ -450,7 +451,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     auto assign(size_t count, Char ch) -> basic_small_string& {
         Assert(count <= std::numeric_limits<size_type>::max(),
                "assign: count should be less than the max value of size_type");
-        auto size_type_count = static_cast<size_type>(count);
+        auto size_type_count = safe::narrow_or_trap<size_type>(count);
         if constexpr (Safe) {
             this->template buffer_reserve<buffer_type::Need0::No, false>(size_type_count);
         }
@@ -493,13 +494,13 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         if (pos > other_size) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("assign: input pos is out of range");
         }
-        const size_t remaining = safe::checked_sub_or_trap(static_cast<size_t>(other_size), pos);
+        const size_t remaining = safe::checked_sub_or_trap(other_size, pos);
         if (this == &str) [[unlikely]] {
             // erase the other part
             count = detail::min_val<size_t>(count, remaining);
             auto* buffer = buffer_type::get_buffer();
             std::memmove(buffer, buffer + pos, count);
-            buffer_type::set_size(static_cast<size_type>(count));
+            buffer_type::set_size(safe::narrow_or_trap<size_type>(count));
             return *this;
         }
         return assign<Safe>(str.data() + pos, detail::min_val<size_t>(count, remaining));
@@ -556,7 +557,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     template <bool Safe = true>
     auto assign(const Char* s, size_t count) -> basic_small_string& {
         SMALLSTRING_CHECK((count <= Core<Char, NullTerminated>::max_long_buffer_size()));
-        return assign(s, static_cast<size_type>(count));
+        return assign(s, safe::narrow_or_trap<size_type>(count));
     }
 
     /**
@@ -585,13 +586,14 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         if constexpr (std::contiguous_iterator<InputIt> &&
                       std::is_same_v<typename std::iterator_traits<InputIt>::value_type, Char>) {
             const auto count = std::distance(first, last);
-            Assert(count >= 0 && static_cast<size_t>(count) < std::numeric_limits<size_type>::max(),
-                   "assign: count should be non-negative and less than the max value of size_type");
             if (count == 0) {
                 clear();
                 return *this;
             }
-            return assign<Safe>(std::to_address(first), static_cast<size_type>(count));
+            const auto size_type_count = safe::narrow_or_trap<size_type>(count);
+            Assert(size_type_count < std::numeric_limits<size_type>::max(),
+                   "assign: count should be non-negative and less than the max value of size_type");
+            return assign<Safe>(std::to_address(first), size_type_count);
         } else {
             // Reverse and other non-contiguous iterators can alias this string.
             // Snapshot before writing; this also consumes input iterators once.
@@ -928,7 +930,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      */
     constexpr auto reserve(size_t new_cap) -> void {
         Assert(new_cap <= std::numeric_limits<size_type>::max(), "new_cap exceeds size_type maximum");
-        this->template buffer_reserve<buffer_type::Need0::Yes, true>(static_cast<size_type>(new_cap));
+        this->template buffer_reserve<buffer_type::Need0::Yes, true>(safe::narrow_or_trap<size_type>(new_cap));
     }
 
     /**
@@ -1002,7 +1004,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
 
         Assert(count <= std::numeric_limits<size_type>::max(),
                "insert: count should be less than the max value of size_type");
-        auto size_type_count = static_cast<size_type>(count);
+        auto size_type_count = safe::narrow_or_trap<size_type>(count);
 
         if constexpr (Safe) {
             this->template allocate_more<buffer_type::Need0::No>(size_type_count);
@@ -1060,20 +1062,21 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
             return insert<Safe>(index, snapshot.data(), snapshot.size());
         }
         // check if the capacity is enough
+        const auto size_type_count = safe::narrow_or_trap<size_type>(count);
         if constexpr (Safe) {
             Assert(count <= std::numeric_limits<size_type>::max(), "count exceeds size_type maximum");
-            this->template allocate_more<buffer_type::Need0::No>(static_cast<size_type>(count));
+            this->template allocate_more<buffer_type::Need0::No>(size_type_count);
         }
         // by now, the capacity is enough
         // memmove the data to the new position
         auto* buffer = buffer_type::get_buffer();
         if (index < old_size) [[likely]] {
             std::memmove(buffer + index + count, buffer + index,
-                         safe::checked_sub_or_trap(static_cast<size_t>(old_size), index));
+                         safe::checked_sub_or_trap(old_size, index));
         }
         // set the new data
         std::memcpy(buffer + index, str, count);
-        buffer_type::increase_size(static_cast<size_type>(count));
+        buffer_type::increase_size(size_type_count);
         return *this;
     }
 
@@ -1148,9 +1151,8 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         if constexpr (std::contiguous_iterator<InputIt>) {
             const auto count = std::distance(first, last);
             if (count == 0) return begin() + index;
-            Assert(count >= 0 && static_cast<size_t>(count) <= std::numeric_limits<size_type>::max(),
-                   "count exceeds size_type maximum");
-            insert<Safe>(index, std::to_address(first), static_cast<size_t>(count));
+            const auto size_type_count = safe::narrow_or_trap<size_type>(count);
+            insert<Safe>(index, std::to_address(first), size_type_count);
         } else {
             basic_small_string snapshot(first, last, buffer_type::get_allocator());
             insert<Safe>(index, snapshot.data(), snapshot.size());
@@ -1183,7 +1185,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     constexpr auto insert(const_iterator pos, const StringViewLike& t) -> iterator {
         auto index = safe::checked_ptr_diff(pos, begin());
-        insert<Safe>(index, t.data(), static_cast<size_type>(t.size()));
+        insert<Safe>(index, t.data(), safe::narrow_or_trap<size_type>(t.size()));
         return begin() + index;
     }
 
@@ -1221,13 +1223,13 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
             SMALLSTRING_THROW_OUT_OF_RANGE("erase: index is out of range");
         }
         // calc the real count
-        const size_t tail = safe::checked_sub_or_trap(static_cast<size_t>(old_size), index);
+        const size_t tail = safe::checked_sub_or_trap(old_size, index);
         const size_t real_count = detail::min_val(count, tail);
         if (real_count == 0) [[unlikely]] {
             // do nothing
             return *this;
         }
-        const size_t new_size = safe::checked_sub_or_trap(static_cast<size_t>(old_size), real_count);
+        const size_t new_size = safe::checked_sub_or_trap(old_size, real_count);
         const size_t right_size = safe::checked_sub_or_trap(tail, real_count);
         // if the count is greater than 0, then move right part of  the data to the new position
         char* buffer_ptr = buffer_type::get_buffer();
@@ -1236,7 +1238,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
             std::memmove(buffer_ptr + index, buffer_ptr + index + real_count, right_size);
         }
         // set the new size
-        buffer_type::set_size(static_cast<size_type>(new_size));
+        buffer_type::set_size(safe::narrow_or_trap<size_type>(new_size));
         return *this;
     }
 
@@ -1297,13 +1299,14 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
             // do nothing
             return *this;
         }
+        const auto size_type_count = safe::narrow_or_trap<size_type>(count);
         if constexpr (Safe) {
             Assert(count <= std::numeric_limits<size_type>::max(), "count exceeds size_type maximum");
-            this->template allocate_more<buffer_type::Need0::No>(static_cast<size_type>(count));
+            this->template allocate_more<buffer_type::Need0::No>(size_type_count);
         }
         // by now, the capacity is enough
         std::memset(end(), c, count);
-        buffer_type::increase_size(static_cast<size_type>(count));
+        buffer_type::increase_size(size_type_count);
         return *this;
     }
 
@@ -1348,7 +1351,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
             // do nothing
             return *this;
         }
-        count = detail::min_val(count, safe::checked_sub_or_trap(static_cast<size_t>(other.size()), pos));
+        count = detail::min_val(count, safe::checked_sub_or_trap(other.size(), pos));
         return append<Safe>(other.data() + pos, count);
     }
 
@@ -1365,6 +1368,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         if (count == 0) [[unlikely]] {
             return *this;
         }
+        const auto size_type_count = safe::narrow_or_trap<size_type>(count);
         if constexpr (Safe) {
             Assert(count <= std::numeric_limits<size_type>::max(), "count exceeds size_type maximum");
             if (count > buffer_type::idle_capacity()) {
@@ -1377,10 +1381,10 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
                 if (aliased) {
                     // Growth can free heap storage or overwrite inline storage.
                     // Also preserve the old terminator when it is part of the source.
-                    this->template allocate_more<buffer_type::Need0::Yes>(static_cast<size_type>(count));
+                    this->template allocate_more<buffer_type::Need0::Yes>(size_type_count);
                     s = buffer_type::get_buffer() + offset;
                 } else {
-                    this->template allocate_more<buffer_type::Need0::No>(static_cast<size_type>(count));
+                    this->template allocate_more<buffer_type::Need0::No>(size_type_count);
                 }
             }
         }
@@ -1388,7 +1392,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         // The source can include the old terminator and overlap the destination.
         std::memmove(end(), s, count);
         Assert(count <= std::numeric_limits<size_type>::max(), "count exceeds size_type maximum");
-        buffer_type::increase_size(static_cast<size_type>(count));
+        buffer_type::increase_size(size_type_count);
         return *this;
     }
 
@@ -1420,9 +1424,8 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         if constexpr (std::contiguous_iterator<InputIt>) {
             const auto count = std::distance(first, last);
             if (count == 0) return *this;
-            Assert(count >= 0 && static_cast<size_t>(count) <= std::numeric_limits<size_type>::max(),
-                   "count exceeds size_type maximum");
-            return append<Safe>(std::to_address(first), static_cast<size_t>(count));
+            const auto size_type_count = safe::narrow_or_trap<size_type>(count);
+            return append<Safe>(std::to_address(first), size_type_count);
         } else {
             // Non-contiguous iterators (including reverse iterators) can also
             // refer into this string. Snapshot before mutating or reallocating it.
@@ -1565,16 +1568,16 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         if (count2 > Core<Char, NullTerminated>::max_long_buffer_size()) [[unlikely]] {
             SMALLSTRING_THROW_LENGTH_ERROR("replace: resulting string exceeds max_size");
         }
-        const size_t tail = safe::checked_sub_or_trap(static_cast<size_t>(old_size), pos);
+        const size_t tail = safe::checked_sub_or_trap(old_size, pos);
         count = detail::min_val(count, tail);
-        const size_t cap_after_pos = safe::checked_sub_or_trap(static_cast<size_t>(cap), pos);
+        const size_t cap_after_pos = safe::checked_sub_or_trap(cap, pos);
 
         if ((count >= tail) and count2 <= cap_after_pos) {
             // copy the data to pos, and no need to move the right part
             std::memset(buffer_type::get_buffer() + pos, ch, count2);
             const size_t new_size = safe::checked_add_or_trap(pos, count2);
             Assert(new_size <= std::numeric_limits<size_type>::max(), "new size exceeds size_type maximum");
-            buffer_type::set_size(static_cast<size_type>(new_size));
+            buffer_type::set_size(safe::narrow_or_trap<size_type>(new_size));
             return *this;
         }
 
@@ -1586,13 +1589,13 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
 
         // else, the count != count2, need to move the right part
         // init a new string
-        const size_t kept = safe::checked_sub_or_trap(static_cast<size_t>(old_size), count);
+        const size_t kept = safe::checked_sub_or_trap(old_size, count);
         size_t new_size = 0;
         if (!safe::checked_add_size(kept, count2, &new_size) ||
             new_size > Core<Char, NullTerminated>::max_long_buffer_size()) [[unlikely]] {
             SMALLSTRING_THROW_LENGTH_ERROR("replace: resulting string exceeds max_size");
         }
-        basic_small_string ret{initialized_later{}, static_cast<size_type>(new_size), buffer_type::get_allocator()};
+        basic_small_string ret{initialized_later{}, safe::narrow_or_trap<size_type>(new_size), buffer_type::get_allocator()};
         Char* p = ret.data();
         // copy the left party
         std::memcpy(p, data(), pos);
@@ -1627,16 +1630,16 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         if (count2 > Core<Char, NullTerminated>::max_long_buffer_size()) [[unlikely]] {
             SMALLSTRING_THROW_LENGTH_ERROR("replace: resulting string exceeds max_size");
         }
-        const size_t tail = safe::checked_sub_or_trap(static_cast<size_t>(old_size), pos);
+        const size_t tail = safe::checked_sub_or_trap(old_size, pos);
         count = detail::min_val(count, tail);
-        const size_t cap_after_pos = safe::checked_sub_or_trap(static_cast<size_t>(cap), pos);
+        const size_t cap_after_pos = safe::checked_sub_or_trap(cap, pos);
 
         if ((count >= tail) and count2 <= cap_after_pos) {  // count == npos still >= old_size - pos.
             // copy the data to pos, and no need to move the right part
             std::memmove(buffer_type::get_buffer() + pos, str, count2);
             const size_t new_size = safe::checked_add_or_trap(pos, count2);
             Assert(new_size <= std::numeric_limits<size_type>::max(), "new size exceeds size_type maximum");
-            buffer_type::set_size(static_cast<size_type>(new_size));
+            buffer_type::set_size(safe::narrow_or_trap<size_type>(new_size));
             return *this;
         }
         if (count == count2) {
@@ -1646,13 +1649,13 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         }
         // else, the count != count2, need to move the right part
         // init a new string
-        const size_t kept = safe::checked_sub_or_trap(static_cast<size_t>(old_size), count);
+        const size_t kept = safe::checked_sub_or_trap(old_size, count);
         size_t new_size = 0;
         if (!safe::checked_add_size(kept, count2, &new_size) ||
             new_size > Core<Char, NullTerminated>::max_long_buffer_size()) [[unlikely]] {
             SMALLSTRING_THROW_LENGTH_ERROR("replace: resulting string exceeds max_size");
         }
-        basic_small_string ret{initialized_later{}, static_cast<size_type>(new_size), buffer_type::get_allocator()};
+        basic_small_string ret{initialized_later{}, safe::narrow_or_trap<size_type>(new_size), buffer_type::get_allocator()};
         Char* p = ret.data();
         // copy the left party
         std::memcpy(p, data(), pos);
@@ -1773,23 +1776,24 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     auto replace(const_iterator first, const_iterator last, InputIt first2, InputIt last2) -> basic_small_string& {
         static_assert(std::is_same_v<typename std::iterator_traits<InputIt>::value_type, Char>,
                       "the value type of the input iterator is not the same as the char type");
-        auto pos = std::distance(cbegin(), first);
-        auto count = std::distance(first, last);
-        if (count < 0) [[unlikely]] {
+        const auto pos_diff = std::distance(cbegin(), first);
+        const auto count_diff = std::distance(first, last);
+        if (count_diff < 0) [[unlikely]] {
             SMALLSTRING_THROW_INVALID_ARGUMENT("the range is invalid");
         }
+        const size_t pos = safe::narrow_or_trap<size_t>(pos_diff);
+        const size_t count = safe::narrow_or_trap<size_t>(count_diff);
         if constexpr (std::contiguous_iterator<InputIt>) {
-            const auto count2 = std::distance(first2, last2);
-            Assert(count2 >= 0, "the source range is invalid");
-            if (count2 == 0) return erase(static_cast<size_t>(pos), static_cast<size_t>(count));
-            return replace(static_cast<size_t>(pos), static_cast<size_t>(count),
-                           std::to_address(first2), static_cast<size_t>(count2));
+            const auto count2_diff = std::distance(first2, last2);
+            Assert(count2_diff >= 0, "the source range is invalid");
+            if (count2_diff == 0) return erase(pos, count);
+            const size_t count2 = safe::narrow_or_trap<size_t>(count2_diff);
+            return replace(pos, count, std::to_address(first2), count2);
         } else {
             // Snapshot non-contiguous sources before writing into this string.
             // The constructor also consumes single-pass input iterators once.
             basic_small_string snapshot(first2, last2, buffer_type::get_allocator());
-            return replace(static_cast<size_t>(pos), static_cast<size_t>(count),
-                           snapshot.data(), snapshot.size());
+            return replace(pos, count, snapshot.data(), snapshot.size());
         }
     }
 
@@ -1862,7 +1866,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         if (pos > current_size) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("copy's pos > size()");
         }
-        count = detail::min_val(count, safe::checked_sub_or_trap(static_cast<size_t>(current_size), pos));
+        count = detail::min_val(count, safe::checked_sub_or_trap(current_size, pos));
         std::memcpy(dest, data() + pos, count);
         return count;
     }
@@ -1878,18 +1882,19 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      */
     auto resize(size_t count) -> void {
         Assert(count <= std::numeric_limits<size_type>::max(), "count exceeds size_type maximum");
+        const auto size_type_count = safe::narrow_or_trap<size_type>(count);
         auto [cap, old_size] = buffer_type::get_capacity_and_size();
 
         if (count <= old_size) [[likely]] {
             // if count == old_size, just set the size
-            buffer_type::set_size(static_cast<size_type>(count));
+            buffer_type::set_size(size_type_count);
             return;
         }
         if (count > cap) {
-            this->template buffer_reserve<buffer_type::Need0::No, true>(static_cast<size_type>(count));
+            this->template buffer_reserve<buffer_type::Need0::No, true>(size_type_count);
         }
-        std::memset(data() + old_size, '\0', safe::checked_sub_or_trap(count, static_cast<size_t>(old_size)));
-        buffer_type::set_size(static_cast<size_type>(count));
+        std::memset(data() + old_size, '\0', safe::checked_sub_or_trap(count, old_size));
+        buffer_type::set_size(size_type_count);
         return;
     }
 
@@ -1905,20 +1910,21 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      */
     auto resize(size_t count, Char ch) -> void {
         Assert(count <= std::numeric_limits<size_type>::max(), "count exceeds size_type maximum");
+        const auto size_type_count = safe::narrow_or_trap<size_type>(count);
         auto [cap, old_size] = buffer_type::get_capacity_and_size();
 
         if (count <= old_size) [[likely]] {
             // if count == old_size, just set the size
-            buffer_type::set_size(static_cast<size_type>(count));
+            buffer_type::set_size(size_type_count);
             return;
         }
         if (count > cap) {
             // if the count is greater than the size, need to reserve
-            this->template buffer_reserve<buffer_type::Need0::No, true>(static_cast<size_type>(count));
+            this->template buffer_reserve<buffer_type::Need0::No, true>(size_type_count);
         }
         // by now, the capacity is enough
-        std::memset(data() + old_size, ch, safe::checked_sub_or_trap(count, static_cast<size_t>(old_size)));
-        buffer_type::set_size(static_cast<size_type>(count));
+        std::memset(data() + old_size, ch, safe::checked_sub_or_trap(count, old_size));
+        buffer_type::set_size(size_type_count);
         return;
     }
 
@@ -1955,7 +1961,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         const auto* data_ptr = buffer_type::get_buffer();
         const auto* first_ptr = data_ptr + pos;
         const auto* const last_ptr = data_ptr + current_size;
-        size_t len = safe::checked_sub_or_trap(static_cast<size_t>(current_size), pos);
+        size_t len = safe::checked_sub_or_trap(current_size, pos);
 
         while (len >= count) {
             const size_t search_len =
@@ -2019,7 +2025,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         if (pos >= current_size) return npos;
         const auto* buffer_ptr = buffer_type::get_buffer();
         const auto* found =
-          traits_type::find(buffer_ptr + pos, safe::checked_sub_or_trap(static_cast<size_t>(current_size), pos), ch);
+          traits_type::find(buffer_ptr + pos, safe::checked_sub_or_trap(current_size, pos), ch);
         return found == nullptr ? npos : safe::checked_ptr_diff(found, buffer_ptr);
     }
 
@@ -2034,7 +2040,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     [[nodiscard]] constexpr auto rfind(const Char* str, size_t pos, size_t str_length) const -> size_t {
         auto current_size = buffer_type::size();
         if (str_length <= current_size) [[likely]] {
-            const size_t max_pos = safe::checked_sub_or_trap(static_cast<size_t>(current_size), str_length);
+            const size_t max_pos = safe::checked_sub_or_trap(current_size, str_length);
             const size_t start = detail::min_val(pos, max_pos);
             const auto* buffer_ptr = buffer_type::get_buffer();
             for (size_t rem = safe::checked_add_or_trap(start, size_t{1}); rem >= 1U; --rem) {
@@ -2420,7 +2426,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         if (pos2 > other.size()) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("compare: pos2 is out of range");
         }
-        count2 = detail::min_val(count2, safe::checked_sub_or_trap(static_cast<size_t>(other.size()), pos2));
+        count2 = detail::min_val(count2, safe::checked_sub_or_trap(other.size(), pos2));
         return compare(pos1, count1, other.data() + pos2, count2);
     }
     /**
@@ -2431,7 +2437,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     [[nodiscard]] constexpr auto compare(const Char* str) const noexcept -> int {
         auto str_len = traits_type::length(str);
         Assert(str_len <= std::numeric_limits<size_type>::max(), "str length exceeds size_type maximum");
-        return compare(0, size(), str, static_cast<size_type>(str_len));
+        return compare(0, size(), str, safe::narrow_or_trap<size_type>(str_len));
     }
     /**
      * @brief Compares substring with null-terminated C-string
@@ -2443,7 +2449,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     [[nodiscard]] constexpr auto compare(size_t pos, size_t count, const Char* str) const -> int {
         auto str_len = traits_type::length(str);
         Assert(str_len <= std::numeric_limits<size_type>::max(), "str length exceeds size_type maximum");
-        return compare(pos, count, str, static_cast<size_type>(str_len));
+        return compare(pos, count, str, safe::narrow_or_trap<size_type>(str_len));
     }
     /**
      * @brief Compares substring with character array of specified length
@@ -2461,7 +2467,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
             SMALLSTRING_THROW_OUT_OF_RANGE("compare: pos1 is out of range");
         }
         // make sure the count1 is valid, if count1 > size() - pos1, set count1 = size() - pos1
-        count1 = detail::min_val(count1, safe::checked_sub_or_trap(static_cast<size_t>(size()), pos1));
+        count1 = detail::min_val(count1, safe::checked_sub_or_trap(size(), pos1));
         auto r = traits_type::compare(data() + pos1, str, detail::min_val<size_t>(count1, count2));
         return r != 0 ? r : count1 > count2 ? 1 : count1 < count2 ? -1 : 0;
     }
@@ -2597,8 +2603,8 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
             SMALLSTRING_THROW_OUT_OF_RANGE("substr: pos is out of range");
         }
 
-        const size_t remaining = safe::checked_sub_or_trap(static_cast<size_t>(current_size), pos);
-        return basic_small_string{data() + pos, static_cast<size_type>(detail::min_val<size_t>(count, remaining)),
+        const size_t remaining = safe::checked_sub_or_trap(current_size, pos);
+        return basic_small_string{data() + pos, safe::narrow_or_trap<size_type>(detail::min_val<size_t>(count, remaining)),
                                   get_allocator()};
     }
 
@@ -2615,7 +2621,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
         if (pos > current_size) [[unlikely]] {
             SMALLSTRING_THROW_OUT_OF_RANGE("substr: pos is out of range");
         }
-        const size_t remaining = safe::checked_sub_or_trap(static_cast<size_t>(current_size), pos);
+        const size_t remaining = safe::checked_sub_or_trap(current_size, pos);
         erase(0, pos);
         if (count < remaining) {
             resize(count);
@@ -2698,7 +2704,7 @@ inline auto operator>>(std::basic_istream<Char, Traits>& is,
     typename _istream_type::iostate err = _istream_type::goodbit;
     if (sentry) {
         const auto width = is.width();
-        const size_t limit = (width > 0) ? static_cast<size_t>(width) : static_cast<size_t>(str.max_size());
+        const size_t limit = (width > 0) ? safe::narrow_or_trap<size_t>(width) : safe::widen_size(str.max_size());
         str.erase();
         for (auto got = is.rdbuf()->sgetc(); extracted < limit; ++extracted) {
             if (got == Traits::eof()) {
@@ -2706,10 +2712,10 @@ inline auto operator>>(std::basic_istream<Char, Traits>& is,
                 is.width(0);
                 break;
             }
-            if (std::isspace(static_cast<char>(got))) {
+            if (std::isspace(got)) {
                 break;
             }
-            str.push_back(static_cast<char>(got));
+            str.push_back(Traits::to_char_type(got));
             got = is.rdbuf()->snextc();
         }
     }
@@ -3128,7 +3134,7 @@ static_assert(sizeof(tiny_byte_string) == 16, "pmr::tiny_byte_string must be 16 
 
 template <typename String>
 auto to_small_string(const char* value, std::pmr::polymorphic_allocator<char> allocator) -> String {
-    return String{value, static_cast<typename String::size_type>(std::strlen(value)), allocator};
+    return String{value, safe::narrow_or_trap<typename String::size_type>(std::strlen(value)), allocator};
 }
 
 template <typename String>

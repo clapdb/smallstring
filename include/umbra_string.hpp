@@ -100,7 +100,7 @@ class basic_umbra_string
     using const_iterator = const Char*;
     using const_reverse_iterator = std::reverse_iterator<const_iterator>;
 
-    static constexpr size_t npos = static_cast<size_t>(-1);
+    static constexpr size_t npos = ~size_t{0};
     static constexpr size_type kInlineCapacity = NullTerminated ? 11U : 12U;
     static constexpr size_t kPrefixBytes = 4U;
     static constexpr size_type kMaxSize = std::numeric_limits<uint32_t>::max() - (NullTerminated ? 1U : 0U);
@@ -168,13 +168,13 @@ class basic_umbra_string
         if (p == nullptr) [[unlikely]] {
             throw_bad_alloc();
         }
-        return static_cast<Char*>(p);
+        return reinterpret_cast<Char*>(p);
     }
 
     void init_inline_bytes(const Char* s, size_t count) noexcept {
         _u.words[0] = 0;
         _u.words[1] = 0;
-        _u.inl.size = static_cast<uint32_t>(count);
+        _u.inl.size = safe::narrow_or_trap<uint32_t>(count);
         if (count > 0) [[likely]] {
             std::memcpy(_u.inl.data, s, count);
         }
@@ -190,7 +190,7 @@ class basic_umbra_string
         if constexpr (NullTerminated) {
             p[count] = '\0';
         }
-        _u.ext.size = static_cast<uint32_t>(count);
+        _u.ext.size = safe::narrow_or_trap<uint32_t>(count);
         std::memcpy(_u.ext.prefix, s, 4U);
         _u.ext.ptr = p;
     }
@@ -200,7 +200,7 @@ class basic_umbra_string
             init_inline_bytes(s, count);
             return;
         }
-        _u.ext.size = static_cast<uint32_t>(count);
+        _u.ext.size = safe::narrow_or_trap<uint32_t>(count);
         std::memcpy(_u.ext.prefix, s, 4U);
         _u.ext.ptr = s;
     }
@@ -242,7 +242,7 @@ class basic_umbra_string
         if (count <= kInlineCapacity) {
             _u.words[0] = 0;
             _u.words[1] = 0;
-            _u.inl.size = static_cast<uint32_t>(count);
+            _u.inl.size = safe::narrow_or_trap<uint32_t>(count);
             if (count > 0) [[likely]] {
                 std::memset(_u.inl.data, ch, count);
             }
@@ -253,7 +253,7 @@ class basic_umbra_string
         if constexpr (NullTerminated) {
             p[count] = '\0';
         }
-        _u.ext.size = static_cast<uint32_t>(count);
+        _u.ext.size = safe::narrow_or_trap<uint32_t>(count);
         std::memset(_u.ext.prefix, ch, 4U);
         _u.ext.ptr = p;
     }
@@ -339,7 +339,7 @@ class basic_umbra_string
         if constexpr (N - 1U <= kInlineCapacity) {
             out.init_inline_bytes(lit, N - 1U);
         } else {
-            out._u.ext.size = static_cast<uint32_t>(N - 1U);
+            out._u.ext.size = safe::narrow_or_trap<uint32_t>(N - 1U);
             std::memcpy(out._u.ext.prefix, lit, 4U);
             out._u.ext.ptr = lit;
         }
@@ -369,7 +369,7 @@ class basic_umbra_string
         if constexpr (NullTerminated) {
             buf[r] = '\0';
         }
-        out._u.ext.size = static_cast<uint32_t>(r);
+        out._u.ext.size = safe::narrow_or_trap<uint32_t>(r);
         std::memcpy(out._u.ext.prefix, buf, 4U);
         out._u.ext.ptr = buf;
         return out;
@@ -442,7 +442,8 @@ class basic_umbra_string
 
     /// View of up to the first 4 bytes stored inline (NEVER dereferences external pointer).
     [[nodiscard, gnu::always_inline]] auto prefix_view() const noexcept -> std::basic_string_view<Char, Traits> {
-        const size_t n = _u.raw.size < 4U ? static_cast<size_t>(_u.raw.size) : size_t{4};
+        const size_t raw_sz = _u.raw.size;
+        const size_t n = raw_sz < 4U ? raw_sz : size_t{4};
         return {_u.inl.data, n};
     }
 
@@ -751,7 +752,8 @@ class basic_umbra_string_builder
     auto operator=(basic_umbra_string_builder&&) -> basic_umbra_string_builder& = delete;
 
     void reserve(size_t new_cap) {
-        if (new_cap > static_cast<size_t>(string_type::kMaxSize)) [[unlikely]] {
+        constexpr size_t kMaxSize = string_type::kMaxSize;
+        if (new_cap > kMaxSize) [[unlikely]] {
             throw_length_error();
         }
         if (new_cap <= _cap) {
@@ -778,7 +780,7 @@ class basic_umbra_string_builder
         size_t offset = 0;
         const bool aliased = safe::checked_sub_size(source_addr, base_addr, &offset) && offset < _size * sizeof(Char);
         const size_t next_size = ensure(count);
-        const Char* src = aliased ? (cur_buf() + static_cast<size_t>(offset / sizeof(Char))) : s;
+        const Char* src = aliased ? (cur_buf() + (offset / sizeof(Char))) : s;
         std::memmove(cur_buf() + _size, src, count * sizeof(Char));
         _size = next_size;
         return *this;
@@ -820,7 +822,7 @@ class basic_umbra_string_builder
     [[nodiscard]] auto cur_buf() noexcept -> Char* { return _ext != nullptr ? _ext : _inline; }
 
     [[nodiscard]] auto ensure(size_t add) -> size_t {
-        constexpr size_t kMaxSize = static_cast<size_t>(string_type::kMaxSize);
+        constexpr size_t kMaxSize = string_type::kMaxSize;
         size_t needed = 0;
         if (!safe::checked_add_size(_size, add, &needed) || needed > kMaxSize) [[unlikely]] {
             throw_length_error();
@@ -842,7 +844,7 @@ class basic_umbra_string_builder
         if (p == nullptr) [[unlikely]] {
             SMALLSTRING_THROW_BAD_ALLOC();
         }
-        auto* next = static_cast<Char*>(p);
+        auto* next = reinterpret_cast<Char*>(p);
         if (_size > 0) {
             std::memcpy(next, cur_buf(), _size);
         }

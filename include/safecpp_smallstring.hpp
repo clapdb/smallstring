@@ -205,14 +205,100 @@ namespace small::safe {
     return out;
 }
 
+template <typename To, typename From>
+[[nodiscard, gnu::always_inline]] constexpr auto try_narrow(From value, To* out) noexcept -> bool {
+#if defined(SMALLSTRING_USE_SAFECPP)
+    return !safecpp::add_overflow(value, To{0}, out);
+#elif defined(__GNUC__) || defined(__clang__)
+    return !__builtin_add_overflow(value, To{0}, out);
+#else
+    if constexpr (std::is_signed_v<From> && std::is_unsigned_v<To>) {
+        if (value < 0) {
+            return false;
+        }
+    }
+    const auto candidate = To(value);
+    if (From(candidate) != value) {
+        return false;
+    }
+    if constexpr (std::is_signed_v<From> != std::is_signed_v<To>) {
+        if ((value < 0) != (candidate < 0)) {
+            return false;
+        }
+    }
+    *out = candidate;
+    return true;
+#endif
+}
+
+template <typename To, typename From>
+[[nodiscard, gnu::always_inline]] constexpr auto narrow_or_trap(From value) noexcept -> To {
+    To out = 0;
+    if (!try_narrow<To>(value, &out)) [[unlikely]] {
+        trap();
+    }
+    return out;
+}
+
+[[nodiscard, gnu::always_inline]] constexpr auto widen_size(std::uint32_t v) noexcept -> std::size_t {
+    return v;
+}
+
+[[nodiscard, gnu::always_inline]] constexpr auto scale_capacity(
+    std::size_t size, float growth, std::size_t max_cap) noexcept -> std::size_t {
+    if (size >= max_cap || growth <= 1.0F) {
+        return size < max_cap ? size : max_cap;
+    }
+    if (growth == 1.5F) {
+        std::size_t out = max_cap;
+        if (!checked_add_size(size, size >> 1U, &out) || out > max_cap) {
+            return max_cap;
+        }
+        return out;
+    }
+    if (growth == 2.0F) {
+        std::size_t out = max_cap;
+        if (!checked_mul_size(size, std::size_t{2}, &out) || out > max_cap) {
+            return max_cap;
+        }
+        return out;
+    }
+    const double g = growth;
+    const double scaled_growth = g * 256.0;
+    if (scaled_growth >= 65536.0) {
+        return max_cap;
+    }
+    std::uint32_t lo = 256U;
+    std::uint32_t hi = 65536U;
+    for (std::uint32_t step = 0U; step < 16U; ++step) {
+        const std::uint32_t diff = checked_sub_u32_or_trap(hi, lo);
+        const std::uint32_t half = checked_add_u32_or_trap(diff, 1U) >> 1U;
+        const std::uint32_t mid = checked_add_u32_or_trap(lo, half);
+        const double d_mid = mid;
+        if (d_mid <= scaled_growth) {
+            lo = mid;
+        } else {
+            hi = checked_sub_u32_or_trap(mid, 1U);
+        }
+    }
+    const std::size_t factor = lo;
+    const std::size_t q = size >> 8U;
+    const std::size_t r = size & 255U;
+    std::size_t hi_part = 0;
+    std::size_t lo_part = 0;
+    std::size_t total = max_cap;
+    if (!checked_mul_size(q, factor, &hi_part) || !checked_mul_size(r, factor, &lo_part) ||
+        !checked_add_size(hi_part, lo_part >> 8U, &total) || total > max_cap) {
+        return max_cap;
+    }
+    return total < size ? size : total;
+}
+
 template <typename T>
 [[nodiscard, gnu::always_inline]] constexpr auto checked_ptr_diff(
     const T* last, const T* first) noexcept -> std::size_t {
     const std::ptrdiff_t diff = last - first;
-    if (diff < 0) [[unlikely]] {
-        trap();
-    }
-    return static_cast<std::size_t>(diff);
+    return narrow_or_trap<std::size_t>(diff);
 }
 
 [[nodiscard, gnu::always_inline]] inline auto checked_alloc(void* ptr) noexcept -> void* {

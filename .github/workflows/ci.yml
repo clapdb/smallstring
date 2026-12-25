@@ -115,7 +115,7 @@ jobs:
         ./build-safecpp/unit/unit_tests
         ./build-safecpp/regression/reg_test
 
-    - name: Run mandatory safecpp static analysis gates (cfg, init, arithmetic, overflow, sign, address)
+    - name: Run mandatory safecpp static analysis gates (cfg, init, arithmetic, overflow, sign, address, cast-style)
       run: |
         python3 scripts/run_safecpp_gate.py \
           --build-dir build-safecpp \

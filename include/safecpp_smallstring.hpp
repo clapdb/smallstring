@@ -40,6 +40,7 @@
 #include "safecpp/byte_span.h"
 #include "safecpp/checked_arithmetic.h"
 #include "safecpp/integer_types.h"
+#include "safecpp/range_int.h"
 #include "safecpp/trap.h"
 #endif
 
@@ -242,6 +243,71 @@ template <typename To, typename From>
 
 [[nodiscard, gnu::always_inline]] constexpr auto widen_size(std::uint32_t v) noexcept -> std::size_t {
     return v;
+}
+
+#if defined(SMALLSTRING_USE_SAFECPP)
+template <std::uint32_t Begin, std::uint64_t End>
+using range_u32 = safecpp::range_u32<Begin, End>;
+#else
+// Zero-dependency 4-byte fallback matching safecpp::range_u32<Begin, End> when
+// building without safecpp headers (SMALLSTRING_USE_SAFECPP=0).
+template <std::uint32_t Begin, std::uint64_t End>
+class range_u32 {
+    static_assert(End <= (std::uint64_t{std::numeric_limits<std::uint32_t>::max()} + 1ULL));
+    static_assert(Begin < End);
+
+    std::uint32_t value_ = Begin;
+
+   public:
+    constexpr range_u32() = default;
+
+    [[nodiscard, gnu::always_inline]] constexpr auto value() const noexcept -> std::int64_t { return value_; }
+
+    template <typename T>
+    [[nodiscard, gnu::always_inline]] constexpr auto to() const noexcept -> T {
+        return value_;
+    }
+
+    template <typename T>
+    [[nodiscard, gnu::always_inline]] constexpr auto try_set(T v) noexcept -> bool {
+        std::uint32_t narrowed = 0;
+        if (!try_narrow<std::uint32_t>(v, &narrowed)) {
+            return false;
+        }
+        if (narrowed < Begin || narrowed >= End) {
+            return false;
+        }
+        value_ = narrowed;
+        return true;
+    }
+
+    template <std::uint32_t ValueBegin, std::uint64_t ValueEnd, std::uint32_t LimitBegin, std::uint64_t LimitEnd>
+    [[nodiscard, gnu::always_inline]] constexpr auto try_set_at_most(
+        range_u32<ValueBegin, ValueEnd> val, range_u32<LimitBegin, LimitEnd> limit) noexcept -> bool {
+        if (val.value() > limit.value()) {
+            return false;
+        }
+        return try_set(val.value());
+    }
+};
+#endif
+
+template <std::uint32_t Begin, std::uint64_t End, typename T>
+[[nodiscard, gnu::always_inline]] constexpr auto make_range_u32_or_trap(T value) noexcept -> range_u32<Begin, End> {
+    range_u32<Begin, End> out;
+    if (!out.try_set(value)) [[unlikely]] {
+        trap();
+    }
+    return out;
+}
+
+template <typename Range, typename T>
+[[gnu::always_inline]] constexpr void set_range_u32_at_most_or_trap(
+    Range& dst, T value, Range limit) noexcept {
+    Range candidate;
+    if (!candidate.try_set(value) || !dst.try_set_at_most(candidate, limit)) [[unlikely]] {
+        trap();
+    }
 }
 
 [[nodiscard, gnu::always_inline]] constexpr auto scale_capacity(

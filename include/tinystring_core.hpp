@@ -1319,21 +1319,21 @@ class tiny_string_buffer
             }
         }
 #endif
-        const auto lhs_sv = _core.get_string_view();
-        const auto rhs_sv = rhs._core.get_string_view();
-        return lhs_sv == rhs_sv;
+        return get_string_view() == rhs.get_string_view();
     }
 
     [[nodiscard, gnu::always_inline]] auto equals(const Char* rhs_data, size_t rhs_size) const noexcept -> bool {
-        return _core.get_string_view() == std::basic_string_view<Char, Traits>(rhs_data, rhs_size);
+        return get_string_view() == std::basic_string_view<Char, Traits>(rhs_data, rhs_size);
     }
 
     [[nodiscard, gnu::always_inline]] auto compare(const tiny_string_buffer& rhs) const noexcept -> int {
-        return _core.get_string_view().compare(rhs._core.get_string_view());
+        return get_string_view().compare(rhs.get_string_view());
     }
 
-    [[nodiscard, gnu::always_inline]] constexpr inline auto get_string_view() const noexcept -> std::string_view {
-        return _core.get_string_view();
+    [[nodiscard, gnu::always_inline]] constexpr inline auto get_string_view() const noexcept
+      -> std::basic_string_view<Char, Traits> {
+        const auto sv = _core.get_string_view();
+        return {sv.data(), sv.size()};
     }
 
 };  // class tiny_string_buffer

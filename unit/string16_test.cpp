@@ -1,6 +1,8 @@
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstring>
+#include <map>
 #include <memory_resource>
 #include <sstream>
 #include <string>
@@ -406,5 +408,321 @@ TEST_CASE("umbra_string / umbra_byte_string (16B Arena-backed German String) exh
         CHECK_THROWS_AS((void)small::small_byte_string::create_uninitialized_string(
                           static_cast<size_t>(small::small_byte_string().max_size()) + 1U),
                         std::length_error);
+
+        // Short inline literal vs long external literal (exercises both from_literal constexpr branches)
+        auto short_lit = small::umbra_string::from_literal("short_lit");
+        CHECK(short_lit.is_inline());
+        CHECK(short_lit == "short_lit");
+        CHECK(short_lit.c_str()[9] == '\0');
     }
+}
+
+TEST_CASE("basic_umbra_string_builder aliased append across stack and heap growth") {
+    std::pmr::monotonic_buffer_resource arena(64 * 1024);
+
+    SUBCASE("intra-stack, stack-to-heap, and heap-to-heap self-append with default scratch resource") {
+        small::umbra_byte_string_builder b;  // uses std::pmr::get_default_resource() (real heap dealloc)
+
+        // Intra-stack (no reallocation): 10B -> 20B
+        b.append("0123456789", 10);
+        b.append(b.data(), b.size());
+        CHECK(b.size() == 20);
+        CHECK(std::string_view(b.data(), b.size()) == "01234567890123456789");
+
+        // Grow to 40B still on 64B inline stack buffer, then spill stack -> heap (40B -> 80B)
+        b.append(b.data(), b.size());
+        CHECK(b.size() == 40);
+        std::string expected(b.data(), b.size());
+
+        b.append(b.data(), b.size());  // 40B -> 80B: spills from _inline to _ext
+        expected += expected;
+        CHECK(b.size() == 80);
+        CHECK(std::string_view(b.data(), b.size()) == expected);
+
+        // Heap -> heap reallocations: 80B -> 160B -> 320B
+        b.append(b.data(), b.size());
+        expected += expected;
+        CHECK(b.size() == 160);
+        CHECK(std::string_view(b.data(), b.size()) == expected);
+
+        b.append(b.data(), b.size());
+        expected += expected;
+        CHECK(b.size() == 320);
+        CHECK(std::string_view(b.data(), b.size()) == expected);
+
+        auto finished = b.finish(&arena);
+        CHECK(finished == expected);
+    }
+
+    SUBCASE("partial aliased slice across heap growth via pointer and string_view overloads") {
+        small::umbra_string_builder b;
+        std::string expected;
+        for (int i = 0; i < 80; ++i) {
+            expected.push_back(static_cast<char>('a' + (i % 26)));
+        }
+        b.append(expected);  // 80B external buffer (cap == 128)
+        CHECK(b.size() == 80);
+
+        // 80 + 50 = 130 > 128 triggers external reallocation while source points inside old buffer!
+        b.append(b.data() + 10, 50);
+        expected.append(expected.data() + 10, 50);
+        CHECK(b.size() == 130);
+        CHECK(std::string_view(b.data(), b.size()) == expected);
+
+        // Also test string_view overload aliasing an interior slice across another reallocation (130 + 130 = 260 > 256)
+        b.append(std::string_view(b.data() + 15, 115));
+        expected.append(expected.data() + 15, 115);
+        b.append(std::string_view(b.data() + 5, 60));  // 245 + 60 = 305 > 256 triggers realloc
+        expected.append(expected.data() + 5, 60);
+        CHECK(b.size() == expected.size());
+        CHECK(std::string_view(b.data(), b.size()) == expected);
+
+        auto finished = b.finish(&arena);
+        CHECK(finished == expected);
+        CHECK(finished.c_str()[finished.size()] == '\0');
+    }
+}
+
+TEST_CASE("transparent_string_equal and transparent_string_less retain content comparison for C-strings") {
+    std::pmr::monotonic_buffer_resource arena(16 * 1024);
+
+    // Distinct stack buffers holding equal content (guaranteed distinct addresses)
+    char buf1[] = "key";
+    char buf2[] = "key";
+    const char* p1 = buf1;
+    const char* p2 = buf2;
+    CHECK(p1 != p2);
+
+    small::transparent_string_equal eq{};
+    small::transparent_string_less lt{};
+
+    CHECK(eq(p1, p2));
+    CHECK(eq(buf1, buf2));
+    CHECK(eq(p1, buf2));
+    CHECK(eq(buf1, p2));
+    CHECK(!lt(p1, p2));
+    CHECK(!lt(p2, p1));
+
+    // Arrange addresses opposite to lexicographical order: lo_bbb < hi_aaa as pointers,
+    // but "aaa" < "bbb" lexicographically!
+    char storage[16]{};
+    std::memcpy(storage, "bbb", 4);
+    std::memcpy(storage + 8, "aaa", 4);
+    const char* lo_bbb = storage;
+    const char* hi_aaa = storage + 8;
+    CHECK(lo_bbb < hi_aaa);
+    CHECK(lt(hi_aaa, lo_bbb));
+    CHECK(!lt(lo_bbb, hi_aaa));
+    CHECK(!eq(hi_aaa, lo_bbb));
+
+    // User-defined type convertible only to const char* (no operator== or operator<)
+    struct CStrWrapper
+    {
+        const char* ptr;
+        operator const char*() const noexcept { return ptr; }
+    };
+    CStrWrapper w1{p1};
+    CStrWrapper w2{p2};
+    CStrWrapper w_aaa{hi_aaa};
+    CStrWrapper w_bbb{lo_bbb};
+    CHECK(eq(w1, w2));
+    CHECK(eq(w1, p2));
+    CHECK(lt(w_aaa, w_bbb));
+    CHECK(!lt(w_bbb, w_aaa));
+
+    // unordered_map<const char*, ..., transparent_string_hash, transparent_string_equal>
+    std::unordered_map<const char*, int, small::transparent_string_hash, small::transparent_string_equal> umap;
+    umap.emplace(p1, 42);
+    CHECK(umap.find(p2) != umap.end());
+    CHECK(umap.find(p2)->second == 42);
+    CHECK(umap.find(buf2) != umap.end());
+    CHECK(umap.find(std::string_view("key")) != umap.end());
+    CHECK(umap.find(std::string("key")) != umap.end());
+    CHECK(umap.find(small::small_string("key")) != umap.end());
+    CHECK(umap.find(small::tiny_string("key")) != umap.end());
+    CHECK(umap.find(small::umbra_byte_string("key", &arena)) != umap.end());
+    CHECK(umap.find("missing") == umap.end());
+
+    // map<const char*, ..., transparent_string_less>
+    std::map<const char*, int, small::transparent_string_less> omap;
+    omap.emplace(lo_bbb, 2);
+    omap.emplace(hi_aaa, 1);
+    REQUIRE(omap.size() == 2);
+    auto it = omap.begin();
+    CHECK(std::string_view(it->first) == "aaa");
+    CHECK(it->second == 1);
+    ++it;
+    CHECK(std::string_view(it->first) == "bbb");
+    CHECK(it->second == 2);
+
+    char lookup_aaa[] = "aaa";
+    CHECK(omap.find(static_cast<const char*>(lookup_aaa)) != omap.end());
+    CHECK(omap.find(static_cast<const char*>(lookup_aaa))->second == 1);
+    CHECK(omap.find(std::string_view("bbb"))->second == 2);
+    CHECK(omap.find(small::small_string("aaa"))->second == 1);
+    CHECK(omap.find(small::tiny_string("bbb"))->second == 2);
+    CHECK(omap.find(small::umbra_byte_string("aaa", &arena))->second == 1);
+
+    // Mixed string type comparisons
+    small::small_string ss("hello_mixed_world");
+    small::tiny_string ts("hello_mixed_world");
+    small::umbra_byte_string us("hello_mixed_world", &arena);
+    small::umbra_byte_string us_hi("zello_mixed_world", &arena);
+    CHECK(eq(ss, ts));
+    CHECK(eq(ss, us));
+    CHECK(eq(ts, us));
+    CHECK(eq(us, "hello_mixed_world"));
+    CHECK(eq("hello_mixed_world", us));
+    CHECK(lt(ss, us_hi));
+    CHECK(lt(us, us_hi));
+    CHECK(!lt(us_hi, us));
+    CHECK(lt("aello_mixed_world", ss));
+    CHECK(lt(ss, "zello_mixed_world"));
+}
+
+namespace {
+
+struct ci_char_traits : public std::char_traits<char>
+{
+    static constexpr auto to_lower(char c) noexcept -> unsigned char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c - 'A' + 'a') : static_cast<unsigned char>(c);
+    }
+
+    static constexpr auto eq(char a, char b) noexcept -> bool { return to_lower(a) == to_lower(b); }
+    static constexpr auto lt(char a, char b) noexcept -> bool { return to_lower(a) < to_lower(b); }
+
+    static constexpr auto compare(const char* s1, const char* s2, size_t n) noexcept -> int {
+        for (size_t i = 0; i < n; ++i) {
+            const auto c1 = to_lower(s1[i]);
+            const auto c2 = to_lower(s2[i]);
+            if (c1 < c2) return -1;
+            if (c1 > c2) return 1;
+        }
+        return 0;
+    }
+
+    static constexpr auto find(const char* s, size_t n, char a) noexcept -> const char* {
+        const auto target = to_lower(a);
+        for (size_t i = 0; i < n; ++i) {
+            if (to_lower(s[i]) == target) return s + i;
+        }
+        return nullptr;
+    }
+};
+
+template <typename CiStr>
+void verify_custom_traits_semantics() {
+    using ci_sv = std::basic_string_view<char, ci_char_traits>;
+    using ci_std = std::basic_string<char, ci_char_traits>;
+
+    // Short inline strings (<= 6B fits inline in both 8B tiny_string and 16B small_string)
+    CiStr s_hello("Hello");
+    CiStr s_lower("hello");
+    CiStr s_upper("HELLO");
+    CiStr s_less("abc");
+    CiStr s_greater("ABD");
+
+    CHECK(s_hello == s_lower);
+    CHECK(s_hello == s_upper);
+    CHECK(!(s_hello != s_lower));
+    CHECK((s_hello <=> s_lower) == std::strong_ordering::equal);
+    CHECK(s_hello.compare(s_lower) == 0);
+    CHECK(s_hello.compare(0, 5, s_lower) == 0);
+    CHECK(s_hello.compare("heLLo") == 0);
+    CHECK(s_hello.compare(ci_sv("hElLo")) == 0);
+    CHECK(s_hello == "heLLo");
+    CHECK(s_hello == ci_sv("hElLo"));
+    CHECK(s_hello == ci_std("HeLlO"));
+    CHECK((s_hello <=> "heLLo") == std::strong_ordering::equal);
+    CHECK((s_hello <=> ci_sv("hElLo")) == std::strong_ordering::equal);
+    CHECK((s_hello <=> ci_std("HeLlO")) == std::strong_ordering::equal);
+    CHECK(s_hello.view() == ci_sv("hElLo"));
+
+    // Ordering: 'c' < 'D' under case-insensitive traits (whereas ASCII 'c' > 'D'!)
+    CHECK(s_less < s_greater);
+    CHECK(s_greater > s_less);
+    CHECK(s_less.compare(s_greater) < 0);
+    CHECK((s_less <=> s_greater) == std::strong_ordering::less);
+    CHECK(s_less < "ABD");
+    CHECK(s_less < ci_sv("ABD"));
+
+    // starts_with, ends_with, contains, find, rfind
+    CHECK(s_hello.starts_with("he"));
+    CHECK(s_hello.starts_with(ci_sv("HE")));
+    CHECK(s_hello.starts_with('h'));
+    CHECK(s_hello.ends_with("LO"));
+    CHECK(s_hello.ends_with(ci_sv("lo")));
+    CHECK(s_hello.ends_with('O'));
+    CHECK(s_hello.contains("ELL"));
+    CHECK(s_hello.contains(ci_sv("eLl")));
+    CHECK(s_hello.contains('L'));
+    CHECK(s_hello.find("LL") == 2);
+    CHECK(s_hello.find(ci_sv("lO")) == 3);
+    CHECK(s_hello.find('L') == 2);
+    CHECK(s_hello.rfind("L") == 3);
+
+    // Long external strings (> 32B -> external storage in both small_string and tiny_string)
+    CiStr long_a("This_Is_A_Long_External_String_For_Custom_Traits_0123456789");
+    CiStr long_b("this_is_a_long_external_string_for_custom_traits_0123456789");
+    CiStr long_c("THIS_IS_A_LONG_EXTERNAL_STRING_FOR_CUSTOM_TRAITS_0123456790");
+    CiStr long_case_ord_a("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac");
+    CiStr long_case_ord_b("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD");
+
+    CHECK(long_a == long_b);
+    CHECK(!(long_a != long_b));
+    CHECK(long_a.compare(long_b) == 0);
+    CHECK(long_a.compare(0, long_a.size(), long_b) == 0);
+    CHECK((long_a <=> long_b) == std::strong_ordering::equal);
+    CHECK(long_a == "THIS_IS_A_LONG_EXTERNAL_STRING_FOR_CUSTOM_TRAITS_0123456789");
+    CHECK(long_a == ci_sv("THIS_IS_A_LONG_EXTERNAL_STRING_FOR_CUSTOM_TRAITS_0123456789"));
+    CHECK(long_a < long_c);
+    CHECK(long_a.compare(long_c) < 0);
+    CHECK(long_case_ord_a < long_case_ord_b);
+    CHECK(long_case_ord_a.compare(long_case_ord_b) < 0);
+    CHECK((long_case_ord_a <=> long_case_ord_b) == std::strong_ordering::less);
+    CHECK(long_a.starts_with("this_is_a_long"));
+    CHECK(long_a.ends_with("CUSTOM_TRAITS_0123456789"));
+    CHECK(long_a.find("external_string") == 15);
+
+    // Mixed inline vs external
+    CHECK(s_hello < long_a);
+    CHECK(s_hello != long_a);
+    CHECK(s_hello.compare(long_a) < 0);
+
+    // StringViewLike overloads (assign, append, find_first_of) with custom Traits string_view
+    CiStr mut;
+    mut.assign(ci_sv("HeL"));
+    mut.append(ci_sv("lO"));
+    CHECK(mut == s_hello);
+    CHECK(mut.find_first_of(ci_sv("XYZL")) == 2);
+}
+
+}  // namespace
+
+TEST_CASE("custom character traits honored across small_string (16B) and tiny_string (8B)") {
+    using ci_small_string = small::basic_small_string<char, small::small_string_buffer, small::malloc_core,
+                                                      ci_char_traits, std::allocator<char>, true>;
+    using ci_small_byte_string = small::basic_small_string<char, small::small_string_buffer, small::malloc_core,
+                                                           ci_char_traits, std::allocator<char>, false>;
+    using ci_tiny_string = small::basic_small_string<char, small::tiny_string_buffer, small::tiny_malloc_core,
+                                                     ci_char_traits, std::allocator<char>, true>;
+    using ci_tiny_byte_string = small::basic_small_string<char, small::tiny_string_buffer, small::tiny_malloc_core,
+                                                          ci_char_traits, std::allocator<char>, false>;
+
+    verify_custom_traits_semantics<ci_small_string>();
+    verify_custom_traits_semantics<ci_small_byte_string>();
+    verify_custom_traits_semantics<ci_tiny_string>();
+    verify_custom_traits_semantics<ci_tiny_byte_string>();
+
+    // Also sanity-check basic_umbra_string with custom traits
+    std::pmr::monotonic_buffer_resource arena(4096);
+    using ci_umbra = small::basic_umbra_string<char, ci_char_traits, true>;
+    ci_umbra u1("Hello", &arena);
+    ci_umbra u2("hello", &arena);
+    ci_umbra u3("This_Is_A_Long_External_Umbra_String_12345", &arena);
+    ci_umbra u4("this_is_a_long_external_umbra_string_12345", &arena);
+    CHECK(u1 == u2);
+    CHECK(u1.compare(u2) == 0);
+    CHECK(u3 == u4);
+    CHECK(u3.compare(u4) == 0);
 }

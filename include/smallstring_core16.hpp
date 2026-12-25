@@ -429,7 +429,7 @@ class small_string_buffer
         }
     }
 
-    [[gnu::always_inline]] void deallocate_external(Char* ptr, size_type usable_cap) noexcept {
+    [[gnu::noinline]] void deallocate_external(Char* ptr, size_type usable_cap) noexcept {
         if constexpr (core_type::use_std_allocator::value) {
             std::free(ptr);
         } else {
@@ -773,13 +773,11 @@ class small_string_buffer
                 return sz == rhs._core.ext.size && (sz == 0 || std::memcmp(_core.ext.ptr, rhs._core.ext.ptr, sz) == 0);
             }
         }
-        const auto lhs_sv = _core.get_string_view();
-        const auto rhs_sv = rhs._core.get_string_view();
-        return lhs_sv == rhs_sv;
+        return get_string_view() == rhs.get_string_view();
     }
 
     [[nodiscard, gnu::always_inline]] auto equals(const Char* rhs_data, size_t rhs_size) const noexcept -> bool {
-        return _core.get_string_view() == std::basic_string_view<Char, Traits>(rhs_data, rhs_size);
+        return get_string_view() == std::basic_string_view<Char, Traits>(rhs_data, rhs_size);
     }
 
     [[nodiscard, gnu::always_inline]] auto compare(const small_string_buffer& rhs) const noexcept -> int {
@@ -813,11 +811,13 @@ class small_string_buffer
                 return lsz < rsz ? -1 : (lsz > rsz ? 1 : 0);
             }
         }
-        return _core.get_string_view().compare(rhs._core.get_string_view());
+        return get_string_view().compare(rhs.get_string_view());
     }
 
-    [[nodiscard, gnu::always_inline]] constexpr inline auto get_string_view() const noexcept -> std::string_view {
-        return _core.get_string_view();
+    [[nodiscard, gnu::always_inline]] constexpr inline auto get_string_view() const noexcept
+      -> std::basic_string_view<Char, Traits> {
+        const auto sv = _core.get_string_view();
+        return {sv.data(), sv.size()};
     }
 };  // class small_string_buffer
 

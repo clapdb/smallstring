@@ -90,6 +90,7 @@ class basic_umbra_string
 #endif
 
    public:
+    using is_content_string_tag = void;
     using value_type = Char;
     using traits_type = Traits;
     using size_type = uint32_t;
@@ -163,7 +164,7 @@ class basic_umbra_string
         return static_cast<Char*>(p);
     }
 
-    [[gnu::always_inline]] void init_inline_bytes(const Char* s, size_t count) noexcept {
+    void init_inline_bytes(const Char* s, size_t count) noexcept {
         _u.words[0] = 0;
         _u.words[1] = 0;
         _u.inl.size = static_cast<uint32_t>(count);
@@ -328,7 +329,13 @@ class basic_umbra_string
         static_assert(N >= 1, "string literal must include NUL terminator");
         static_assert(N - 1U <= kMaxSize, "string literal exceeds basic_umbra_string::kMaxSize");
         basic_umbra_string out;
-        out.init_borrowed_unchecked(lit, N - 1U);
+        if constexpr (N - 1U <= kInlineCapacity) {
+            out.init_inline_bytes(lit, N - 1U);
+        } else {
+            out._u.ext.size = static_cast<uint32_t>(N - 1U);
+            std::memcpy(out._u.ext.prefix, lit, 4U);
+            out._u.ext.ptr = lit;
+        }
         return out;
     }
 
@@ -750,8 +757,13 @@ class basic_umbra_string_builder
         if (count == 0) {
             return *this;
         }
+        const auto base_addr = reinterpret_cast<std::uintptr_t>(cur_buf());
+        const auto source_addr = reinterpret_cast<std::uintptr_t>(s);
+        const auto offset = source_addr - base_addr;
+        const bool aliased = source_addr >= base_addr && offset < _size * sizeof(Char);
         ensure(count);
-        std::memcpy(cur_buf() + _size, s, count);
+        const Char* src = aliased ? (cur_buf() + static_cast<size_t>(offset / sizeof(Char))) : s;
+        std::memmove(cur_buf() + _size, src, count * sizeof(Char));
         _size += count;
         return *this;
     }

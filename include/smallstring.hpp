@@ -306,7 +306,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @note Accepts std::string_view and similar types
      */
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> and
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> and
                  not std::is_convertible_v<const StringViewLike&, const Char*>)
     constexpr basic_small_string(const StringViewLike& s, [[maybe_unused]] const Allocator& allocator = Allocator())
         : basic_small_string(initialized_later{}, s.size(), allocator) {
@@ -324,7 +324,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      */
     template <class StringViewLike>
         requires(std::is_convertible_v<const StringViewLike&, const Char*> and
-                 not std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>>)
+                 not std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>>)
     constexpr basic_small_string(const StringViewLike& s, size_type pos, size_type n,
                                  [[maybe_unused]] const Allocator& allocator = Allocator())
         : basic_small_string(initialized_later{}, n, allocator) {
@@ -429,7 +429,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @note Uses .data() and .size() methods from string view interface
      */
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> and
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> and
                  not std::is_convertible_v<const StringViewLike&, const Char*>)
     auto operator=(const StringViewLike& s) -> basic_small_string& {
         return assign(s.data(), s.size());
@@ -620,7 +620,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @note Uses .data() and .size() methods from string view interface
      */
     template <class StringViewLike, bool Safe = true>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> and
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> and
                  not std::is_convertible_v<const StringViewLike&, const Char*>)
     auto assign(const StringViewLike& s) -> basic_small_string& {
         return assign<Safe>(s.data(), s.size());
@@ -638,7 +638,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      */
     template <class StringViewLike, bool Safe = true>
         requires(std::is_convertible_v<const StringViewLike&, const Char*> and
-                 not std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>>)
+                 not std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>>)
     auto assign(const StringViewLike& s, size_t pos, size_t n = npos) -> basic_small_string& {
         return assign<Safe>(s + pos, detail::min_val<size_t>(n, s.size() - pos));
     }
@@ -1177,7 +1177,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return Iterator to the first inserted character
      */
     template <class StringViewLike, bool Safe = true>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     constexpr auto insert(const_iterator pos, const StringViewLike& t) -> iterator {
         auto index = pos - begin();
@@ -1196,7 +1196,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return Iterator to the first inserted character
      */
     template <class StringViewLike, bool Safe = true>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     constexpr auto insert(const_iterator pos, const StringViewLike& t, size_t pos2, size_t count = npos) -> iterator {
         auto sub = t.substr(pos2, count);
@@ -1448,7 +1448,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return Reference to this string
      */
     template <class StringViewLike, bool Safe = true>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     constexpr auto append(const StringViewLike& t) -> basic_small_string& {
         return append<Safe>(t.data(), t.size());
@@ -1464,7 +1464,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return Reference to this string
      */
     template <class StringViewLike, bool Safe = true>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     constexpr auto append(const StringViewLike& s, size_t pos, size_t count = npos) -> basic_small_string& {
         if (count == npos or count + pos > s.size()) {
@@ -1531,7 +1531,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @note Equivalent to append(t)
      */
     template <class StringViewLike, bool Safe = true>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     auto operator+=(const StringViewLike& t) -> basic_small_string& {
         return append<Safe>(t);
@@ -1795,7 +1795,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @note Uses .data() and .size() methods from string view interface
      */
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     auto replace(const_iterator first, const_iterator last, const StringViewLike& view) -> basic_small_string& {
         return replace(first, last, view.data(), view.size());
@@ -1813,7 +1813,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @note Extracts substring from view using data() + pos2
      */
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     auto replace(size_t pos, size_t count, const StringViewLike& view, size_t pos2, size_t count2 = npos)
       -> basic_small_string& {
@@ -1980,7 +1980,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return Position of first match, or npos if not found
      */
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     [[nodiscard]] constexpr auto find(const StringViewLike& view, size_t pos = 0) const -> size_t {
         return find(view.data(), pos, view.size());
@@ -2051,7 +2051,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return Position of last match, or npos if not found
      */
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     [[nodiscard]] constexpr auto rfind(const StringViewLike& view, size_t pos = npos) const -> size_t {
         return rfind(view.data(), pos, view.size());
@@ -2127,7 +2127,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return Position of first matching character, or npos if not found
      */
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     [[nodiscard]] constexpr auto find_first_of(const StringViewLike& view, size_t pos = 0) const -> size_t {
         return find_first_of(view.data(), pos, view.size());
@@ -2191,7 +2191,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return Position of first non-matching character, or npos if not found
      */
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     [[nodiscard]] constexpr auto find_first_not_of(const StringViewLike& view, size_t pos = 0) const -> size_t {
         return find_first_not_of(view.data(), pos, view.size());
@@ -2259,7 +2259,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return Position of the last occurrence of any character from view, or npos if not found
      */
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     [[nodiscard]] constexpr auto find_last_of(const StringViewLike& view, size_t pos = npos) const -> size_t {
         return find_last_of(view.data(), pos, view.size());
@@ -2318,7 +2318,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     }
 
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     /**
      * @brief Finds the last character that is not in a string-like object.
@@ -2441,7 +2441,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return Negative value if this < view, 0 if equal, positive if this > view
      */
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     [[nodiscard]] constexpr auto compare(const StringViewLike& view) const noexcept -> int {
         auto this_size = size();
@@ -2451,14 +2451,14 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
     }
 
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     [[nodiscard]] constexpr auto compare(size_t pos, size_t count, const StringViewLike& view) const -> int {
         return compare(pos, count, view.data(), view.size());
     }
 
     template <class StringViewLike>
-        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char>> &&
+        requires(std::is_convertible_v<const StringViewLike&, std::basic_string_view<Char, Traits>> &&
                  !std::is_convertible_v<const StringViewLike&, const Char*>)
     [[nodiscard]] constexpr auto compare(size_t pos1, size_t count1, const StringViewLike& view, size_t pos2,
                                          size_t count2 = npos) const -> int {
@@ -2475,7 +2475,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @return true if string starts with view, false otherwise
      * @note C++20-compatible starts_with functionality
      */
-    [[nodiscard]] constexpr auto starts_with(std::basic_string_view<Char> view) const noexcept -> bool {
+    [[nodiscard]] constexpr auto starts_with(std::basic_string_view<Char, Traits> view) const noexcept -> bool {
         return size() >= view.size() && compare(0, view.size(), view.data(), view.size()) == 0;
     }
 
@@ -2503,7 +2503,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @param view String view to check for at the end
      * @return true if the string ends with view, false otherwise
      */
-    [[nodiscard]] constexpr auto ends_with(std::basic_string_view<Char> view) const noexcept -> bool {
+    [[nodiscard]] constexpr auto ends_with(std::basic_string_view<Char, Traits> view) const noexcept -> bool {
         return size() >= view.size() && compare(size() - view.size(), view.size(), view.data(), view.size()) == 0;
     }
 
@@ -2531,7 +2531,7 @@ class basic_small_string : private Buffer<Char, Core, Traits, Allocator, NullTer
      * @param view String view to search for
      * @return true if the string contains view, false otherwise
      */
-    [[nodiscard]] constexpr auto contains(std::basic_string_view<Char> view) const noexcept -> bool {
+    [[nodiscard]] constexpr auto contains(std::basic_string_view<Char, Traits> view) const noexcept -> bool {
         return find(view) != npos;
     }
 
@@ -3135,12 +3135,39 @@ struct transparent_string_hash {
     }
 };
 
-struct transparent_string_equal {
+namespace detail {
+
+template <typename T>
+inline constexpr bool is_content_string_v = false;
+
+template <typename Char, typename Traits, typename Alloc>
+inline constexpr bool is_content_string_v<std::basic_string<Char, Traits, Alloc> > = true;
+
+template <typename Char, typename Traits>
+inline constexpr bool is_content_string_v<std::basic_string_view<Char, Traits> > = true;
+
+template <typename Char,
+          template <typename, template <class, bool> class, class T, class A, bool N, float G> class Buffer,
+          template <typename, bool> class Core, class Traits, class Allocator, bool NullTerminated, float Growth>
+inline constexpr bool
+  is_content_string_v<basic_small_string<Char, Buffer, Core, Traits, Allocator, NullTerminated, Growth> > = true;
+
+template <typename T>
+concept content_string_like =
+  is_content_string_v<std::remove_cvref_t<T> > || requires { typename std::remove_cvref_t<T>::is_content_string_tag; };
+
+}  // namespace detail
+
+struct transparent_string_equal
+{
     using is_transparent = void;
 
     template <typename T1, typename T2>
     [[nodiscard, gnu::always_inline]] auto operator()(const T1& lhs, const T2& rhs) const noexcept -> bool {
-        if constexpr (requires { { lhs == rhs } -> std::convertible_to<bool>; }) {
+        if constexpr ((detail::content_string_like<T1> || detail::content_string_like<T2>) && requires {
+                          lhs == rhs;
+                          requires std::is_convertible_v<decltype(lhs == rhs), bool>;
+                      }) {
             return lhs == rhs;
         } else {
             return std::string_view(lhs) == std::string_view(rhs);
@@ -3148,12 +3175,16 @@ struct transparent_string_equal {
     }
 };
 
-struct transparent_string_less {
+struct transparent_string_less
+{
     using is_transparent = void;
 
     template <typename T1, typename T2>
     [[nodiscard, gnu::always_inline]] auto operator()(const T1& lhs, const T2& rhs) const noexcept -> bool {
-        if constexpr (requires { { lhs < rhs } -> std::convertible_to<bool>; }) {
+        if constexpr ((detail::content_string_like<T1> || detail::content_string_like<T2>) && requires {
+                          lhs < rhs;
+                          requires std::is_convertible_v<decltype(lhs < rhs), bool>;
+                      }) {
             return lhs < rhs;
         } else {
             return std::string_view(lhs) < std::string_view(rhs);

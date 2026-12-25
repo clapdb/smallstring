@@ -340,8 +340,10 @@ struct Small16BufferProbe
 {
     using Base = small::small_string_buffer<char, small::malloc_core, std::char_traits<char>, std::allocator<char>,
                                             NullTerminated>;
-    using Base::calculate_new_buffer_size;
-    using Base::max_aligned_long_buffer_size;
+    using Base::calculate_grown_capacity;
+    static consteval auto max_cap() noexcept -> size_t {
+        return small::malloc_core<char, NullTerminated>::max_size();
+    }
 };
 }  // namespace
 
@@ -377,22 +379,18 @@ TEST_CASE("calculate_new_buffer_size long buffer alignment clamping") {
     SUBCASE("small_string (16B) external growth clamps cleanly at 31-bit max capacity") {
         using ProbeNul = Small16BufferProbe<true>;
         using ProbeByte = Small16BufferProbe<false>;
-        const auto g_nul = ProbeNul::calculate_new_buffer_size(1500000000UL, 3.0F);
-        CHECK(g_nul.core_type == small::CoreType::Short);
-        CHECK(g_nul.buffer_size == ProbeNul::max_aligned_long_buffer_size());
-
-        const auto g_byte = ProbeByte::calculate_new_buffer_size(1500000000UL, 3.0F);
-        CHECK(g_byte.core_type == small::CoreType::Short);
-        CHECK(g_byte.buffer_size == ProbeByte::max_aligned_long_buffer_size());
+        CHECK(ProbeNul::calculate_grown_capacity(1500000000UL, 3.0F) == ProbeNul::max_cap());
+        CHECK(ProbeByte::calculate_grown_capacity(1500000000UL, 3.0F) == ProbeByte::max_cap());
 
         // Custom large growth factor (>= 256.0F) must scale size * growth, not jump straight to max_cap
-        const auto g_large = ProbeNul::calculate_new_buffer_size(14UL, 256.0F);
-        CHECK(g_large.buffer_size >= 3584U);
-        CHECK(g_large.buffer_size <= 3600U);
+        CHECK(small::safe::scale_capacity(14UL, 256.0F, ProbeNul::max_cap()) == 3584UL);
+        const auto g_large = ProbeNul::calculate_grown_capacity(15UL, 256.0F);
+        CHECK(g_large >= 3840U);
+        CHECK(g_large <= 3856U);
 
         // Fractional growth factor just above 1.0F (e.g. 1.001F) must preserve geometric growth
-        const auto g_frac = ProbeNul::calculate_new_buffer_size(10000UL, 1.001F);
-        CHECK(g_frac.buffer_size >= 10010U);
-        CHECK(g_frac.buffer_size <= 10024U);
+        const auto g_frac = ProbeNul::calculate_grown_capacity(10000UL, 1.001F);
+        CHECK(g_frac >= 10010U);
+        CHECK(g_frac <= 10024U);
     }
 }

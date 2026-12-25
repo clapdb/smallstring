@@ -15,12 +15,14 @@
 #pragma once
 
 // Internal header included by smallstring.hpp (also module-owned when SMALLSTRING_MODULE_INTERFACE is set).
-// Defines shared primitives and the 16-byte Pure-SSO core/buffer (`malloc_core`, `pmr_core`, `small_string_buffer`).
+// Defines shared primitives and the 16-byte 2-state Pure-SSO core/buffer (`malloc_core`, `pmr_core`,
+// `small_string_buffer`).
 
 namespace small {
 #ifndef Assert
 #define Assert(condition, message) assert((condition) && (message))
 #endif
+
 namespace detail {
 inline constexpr uint64_t kMinAlignSize = 8;
 
@@ -95,81 +97,20 @@ constexpr auto copy_range(InputIt first, InputIt last, OutputIt out) -> OutputIt
 using detail::AlignUpTo;
 using detail::kMinAlignSize;
 
-/**
- * @brief Storage strategy enumeration for small string optimization
- * @note Defines three storage modes based on string length and capacity requirements
- * @note Stored as 2-bit flag in the most significant bits of storage metadata
- * @note Ordered by capacity: Internal < Short < Long
- */
-enum class CoreType : uint8_t
-{
-    /**
-     * @brief Internal storage for very small strings (up to 6-7 characters)
-     * @note Data stored directly in the string object, no heap allocation
-     * @note Most efficient for short strings, zero allocation overhead
-     */
-    Internal = 0,
-
-    /**
-     * @brief Short external storage for small strings (up to 255-256 characters)
-     * @note Uses external heap allocation with compact 8-byte metadata
-     * @note Capacity limited to 32 * 8 bytes, size up to 256 characters
-     */
-    Short = 1,
-
-    /**
-     * @brief Long external storage for strings larger than Short (> 256 characters)
-     * @note Uses an 8-byte buffer header to store full 32-bit capacity and size
-     */
-    Long = 2
-};
-
-/// @brief Constant representing the Internal core type as uint8_t
-/// @note Used for efficient type checking and storage classification
-constexpr inline uint8_t kIsInternal = std::to_underlying(CoreType::Internal);
-
-/// @brief Constant representing the Short core type as uint8_t
-/// @note Used for efficient type checking and storage classification
-constexpr inline uint8_t kIsShort = std::to_underlying(CoreType::Short);
-
-/// @brief Constant representing the Long core type as uint8_t
-/// @note Used for efficient type checking and storage classification
-constexpr inline uint8_t kIsLong = std::to_underlying(CoreType::Long);
-
-/**
- * @brief Combines buffer size information with core type flag
- * @tparam S Size type (typically uint32_t)
- * @note Used for efficient storage of buffer metadata in 8-byte aligned structure
- */
-template <typename S>
-struct buffer_type_and_size
-{
-    S buffer_size;       ///< Total size of allocated buffer in bytes
-    CoreType core_type;  ///< Storage strategy: Internal/Short/Long
-};
-
-static_assert(sizeof(buffer_type_and_size<uint32_t>) == 8);
-
-/**
- * @brief Stores string capacity and current size for external buffers
- * @tparam S Size type (typically uint32_t)
- * @note Used in buffer headers for Long storage type
- * @note Capacity excludes null termination and header overhead
- */
 template <typename S>
 struct capacity_and_size
 {
-    S capacity;  ///< Maximum character capacity (excluding null terminator)
-    S size;      ///< Current number of characters in string
+    S capacity;
+    S size;
 };
 
 static_assert(sizeof(capacity_and_size<uint32_t>) == 8);
 
 // ============================================================================
-// 16-byte Pure-SSO Core & Buffer (`malloc_core`, `pmr_core`, `small_string_buffer`)
+// 16-byte 2-State Pure-SSO Core & Buffer (`malloc_core`, `pmr_core`, `small_string_buffer`)
 //
 // Layout (little-endian, sizeof == 16, alignof == 8):
-//   Internal (byte[15] bit 7 == 0): [Char data[15]][size:7 | 0:1]
+//   Inline   (byte[15] bit 7 == 0): [Char data[15]][size:7 | 0:1]
 //     - 14 bytes inline (NullTerminated = true) or 15 bytes inline (NullTerminated = false).
 //   External (byte[15] bit 7 == 1): [Char* ptr (8B)][uint32_t size (4B)][cap:31 | 1:1 (4B)]
 //     - Full 64-bit pointer, zero heap header, inline 31-bit capacity (~2 GiB), no COW.
@@ -217,11 +158,7 @@ struct malloc_core
         return NullTerminated ? 14U : 15U;
     }
 
-    consteval static inline auto median_long_buffer_header_size() noexcept -> size_type {
-        return NullTerminated ? 1U : 0U;
-    }
-
-    consteval static inline auto max_long_buffer_size() noexcept -> size_type {
+    consteval static inline auto max_size() noexcept -> size_type {
         return kCapacityMask32 - (NullTerminated ? 1U : 0U);
     }
 
@@ -229,12 +166,12 @@ struct malloc_core
         return bytes[15] >= 0x80U;
     }
 
-    [[nodiscard, gnu::always_inline]] auto ext_capacity() const noexcept -> size_type {
-        return ext.cap_and_flag & kCapacityMask32;
+    [[nodiscard, gnu::always_inline]] auto is_inline() const noexcept -> bool {
+        return !is_external();
     }
 
-    [[nodiscard, gnu::always_inline]] auto get_core_type() const noexcept -> uint8_t {
-        return is_external() ? kIsShort : kIsInternal;
+    [[nodiscard, gnu::always_inline]] auto ext_capacity() const noexcept -> size_type {
+        return ext.cap_and_flag & kCapacityMask32;
     }
 
     [[nodiscard, gnu::always_inline]] auto begin_ptr() noexcept -> Char* {
@@ -246,6 +183,10 @@ struct malloc_core
     }
 
     [[nodiscard, gnu::always_inline]] auto end_ptr() noexcept -> Char* {
+        return is_external() ? (ext.ptr + ext.size) : (inl.data + inl.size_and_flag);
+    }
+
+    [[nodiscard, gnu::always_inline]] auto end_ptr() const noexcept -> const Char* {
         return is_external() ? (ext.ptr + ext.size) : (inl.data + inl.size_and_flag);
     }
 
@@ -407,12 +348,6 @@ class small_string_buffer
     constexpr static size_t npos = std::numeric_limits<size_type>::max();
     using core_type = Core<Char, NullTerminated>;
 
-    enum class Need0 : bool
-    {
-        Yes = true,
-        No = false
-    };
-
    private:
     core_type _core;
 
@@ -428,20 +363,6 @@ class small_string_buffer
 
     [[noreturn, gnu::noinline]] static void throw_length_error() {
         SMALLSTRING_THROW_LENGTH_ERROR("basic_small_string exceeds max capacity");
-    }
-
-    [[nodiscard, gnu::always_inline]] static constexpr auto round_external_cap(size_t required) -> size_type {
-        constexpr size_type kMaxCap = core_type::max_long_buffer_size();
-        if (required > kMaxCap) [[unlikely]] {
-            throw_length_error();
-        }
-        size_t with_nul = 0;
-        if (!safe::checked_add_size(required, size_t{NullTerminated ? 1U : 0U}, &with_nul)) [[unlikely]] {
-            throw_length_error();
-        }
-        const size_t total = safe::narrow_or_trap<size_t>(detail::AlignUpTo<8>(with_nul));
-        const size_t usable = safe::checked_sub_or_trap(total, size_t{NullTerminated ? 1U : 0U});
-        return safe::narrow_or_trap<size_type>(detail::min_val<size_t>(usable, kMaxCap));
     }
 
     [[nodiscard, gnu::always_inline]] auto allocate_external(size_type usable_cap) -> Char* {
@@ -467,36 +388,28 @@ class small_string_buffer
     }
 
    protected:
-    [[nodiscard, gnu::always_inline]] consteval static inline auto max_aligned_long_buffer_size() noexcept -> size_t {
-        return core_type::max_long_buffer_size();
-    }
-
-    [[nodiscard, gnu::always_inline]] constexpr static inline auto calculate_new_buffer_size(size_t size)
-      -> buffer_type_and_size<size_type> {
-        if (size <= core_type::internal_buffer_size()) {
-            return {.buffer_size = core_type::internal_buffer_size(), .core_type = CoreType::Internal};
+    [[nodiscard, gnu::always_inline]] static constexpr auto round_external_cap(size_t required) -> size_type {
+        constexpr size_type kMaxCap = core_type::max_size();
+        if (required > kMaxCap) [[unlikely]] {
+            throw_length_error();
         }
-        return {.buffer_size = round_external_cap(size), .core_type = CoreType::Short};
-    }
-
-    [[nodiscard, gnu::always_inline]] constexpr static inline auto calculate_new_buffer_size(size_t size,
-                                                                                             float growth)
-      -> buffer_type_and_size<size_type> {
-        constexpr size_t kMaxCap = core_type::max_long_buffer_size();
-        const size_t target = safe::scale_capacity(size, growth, kMaxCap);
-        return calculate_new_buffer_size(detail::max_val(size, target));
-    }
-
-    [[nodiscard]] auto get_core_type() const noexcept -> uint8_t { return _core.get_core_type(); }
-
-    constexpr void initial_allocate(buffer_type_and_size<size_type> cap_and_type, size_type sz) {
-        if (cap_and_type.core_type == CoreType::Internal) {
-            _core.set_internal_size(sz);
-        } else {
-            const size_type cap = cap_and_type.buffer_size;
-            Char* p = allocate_external(cap);
-            _core.set_external(p, sz, cap);
+        size_t with_nul = 0;
+        if (!safe::checked_add_size(required, size_t{NullTerminated ? 1U : 0U}, &with_nul)) [[unlikely]] {
+            throw_length_error();
         }
+        const size_t total = safe::narrow_or_trap<size_t>(detail::AlignUpTo<8>(with_nul));
+        const size_t usable = safe::checked_sub_or_trap(total, size_t{NullTerminated ? 1U : 0U});
+        return safe::narrow_or_trap<size_type>(detail::min_val<size_t>(usable, kMaxCap));
+    }
+
+    [[nodiscard, gnu::always_inline]] static constexpr auto calculate_grown_capacity(
+        size_t required, float growth = Growth) -> size_type {
+        if (required <= core_type::internal_buffer_size()) {
+            return core_type::internal_buffer_size();
+        }
+        constexpr size_t kMaxCap = core_type::max_size();
+        const size_t target = safe::scale_capacity(required, growth, kMaxCap);
+        return round_external_cap(detail::max_val(required, target));
     }
 
     [[gnu::always_inline]] constexpr inline void initial_allocate(size_t new_string_size) {
@@ -509,13 +422,12 @@ class small_string_buffer
         _core.set_external(p, safe::narrow_or_trap<size_type>(new_string_size), cap);
     }
 
-    template <Need0 Term = Need0::Yes>
     [[gnu::noinline]] void grow_for_append(size_type add_count) {
         const bool was_ext = _core.is_external();
         const size_type inl_sz = _core.inl.size_and_flag;
         const size_type old_size = was_ext ? _core.ext.size : inl_sz;
         const size_t needed = safe::checked_add_or_trap(old_size, add_count);
-        constexpr size_t kMaxCap = core_type::max_long_buffer_size();
+        constexpr size_t kMaxCap = core_type::max_size();
         if (needed > kMaxCap) [[unlikely]] {
             throw_length_error();
         }
@@ -528,7 +440,7 @@ class small_string_buffer
         if (old_size > 0) [[likely]] {
             std::memcpy(new_ptr, was_ext ? _core.ext.ptr : _core.inl.data, old_size);
         }
-        if constexpr (NullTerminated && Term == Need0::Yes) {
+        if constexpr (NullTerminated) {
             new_ptr[old_size] = '\0';
         }
         if (was_ext) {
@@ -539,39 +451,11 @@ class small_string_buffer
         _core.ext.cap_and_flag = new_cap | core_type::kExternalFlag32;
     }
 
-    [[gnu::noinline]] void grow_and_append(const Char* s, size_type add_count) {
-        const bool was_ext = _core.is_external();
-        const Char* cur = was_ext ? _core.ext.ptr : _core.inl.data;
-        const size_type inl_sz = _core.inl.size_and_flag;
-        const size_type old_size = was_ext ? _core.ext.size : inl_sz;
-        const size_t needed = safe::checked_add_or_trap(old_size, add_count);
-        constexpr size_t kMaxCap = core_type::max_long_buffer_size();
-        if (needed > kMaxCap) [[unlikely]] {
-            throw_length_error();
-        }
-        const size_t cur_cap =
-          was_ext ? safe::widen_size(_core.ext_capacity()) : safe::widen_size(core_type::internal_buffer_size());
-        const size_t grown = safe::scale_capacity(cur_cap, Growth, kMaxCap);
-        const size_t target = detail::min_val<size_t>(detail::max_val(needed, grown), kMaxCap);
-        const size_type new_cap = round_external_cap(target);
-        Char* new_ptr = allocate_external(new_cap);
-        if (old_size > 0) [[likely]] {
-            std::memcpy(new_ptr, cur, old_size);
-        }
-        // Copy source BEFORE freeing old buffer so self-aliased append(s.data(), s.size()) is safe.
-        std::memcpy(new_ptr + old_size, s, add_count);
-        if (was_ext) {
-            deallocate_external(_core.ext.ptr, _core.ext_capacity());
-        }
-        _core.set_external(new_ptr, safe::narrow_or_trap<size_type>(needed), new_cap);
-    }
-
-    template <Need0 Term = Need0::Yes>
     [[gnu::always_inline]] void allocate_more(size_type new_append_size) {
         if (_core.idle_capacity() >= new_append_size) [[likely]] {
             return;
         }
-        grow_for_append<Term>(new_append_size);
+        grow_for_append(new_append_size);
     }
 
     [[nodiscard, gnu::always_inline]] auto prepare_append(size_type count) -> Char* {
@@ -598,7 +482,7 @@ class small_string_buffer
                 return dst;
             }
         }
-        grow_for_append<Need0::No>(count);
+        grow_for_append(count);
         const size_type old_size = _core.ext.size;
         _core.ext.size = safe::checked_add_u32_or_trap(old_size, count);
         Char* dst = _core.ext.ptr + old_size;
@@ -609,11 +493,8 @@ class small_string_buffer
     }
 
    public:
-    template <Need0 Term, bool NeedCopy>
-    constexpr auto buffer_reserve(size_type new_cap) -> void {
-#ifndef NDEBUG
-        auto origin_core_type = _core.get_core_type();
-#endif
+    template <bool PreserveData = true>
+    constexpr void reserve_capacity(size_type new_cap) {
         const bool was_ext = _core.is_external();
         const size_type old_cap = was_ext ? _core.ext_capacity() : core_type::internal_buffer_size();
         const size_type inl_sz = _core.inl.size_and_flag;
@@ -621,13 +502,13 @@ class small_string_buffer
         if (new_cap > old_cap) [[likely]] {
             const size_type cap = round_external_cap(new_cap);
             Char* new_ptr = allocate_external(cap);
-            if constexpr (NeedCopy) {
+            if constexpr (PreserveData) {
                 if (old_size > 0) [[likely]] {
                     std::memcpy(new_ptr, was_ext ? _core.ext.ptr : _core.inl.data, old_size);
                 }
-            }
-            if constexpr (NullTerminated && Term == Need0::Yes && NeedCopy) {
-                new_ptr[old_size] = '\0';
+                if constexpr (NullTerminated) {
+                    new_ptr[old_size] = '\0';
+                }
             }
             if (was_ext) {
                 deallocate_external(_core.ext.ptr, old_cap);
@@ -636,12 +517,48 @@ class small_string_buffer
             _core.ext.size = old_size;
             _core.ext.cap_and_flag = cap | core_type::kExternalFlag32;
         }
-#ifndef NDEBUG
-        auto new_core_type = _core.get_core_type();
-        Assert(origin_core_type <= new_core_type, "the core type should stay or grow");
-#endif
     }
 
+    constexpr void shrink_to_fit() {
+        if (!_core.is_external()) {
+            return;
+        }
+        const size_type sz = _core.ext.size;
+        const size_type old_cap = _core.ext_capacity();
+        if (sz <= core_type::internal_buffer_size()) {
+            Char* old_ptr = _core.ext.ptr;
+            if (sz > 0) [[likely]] {
+                std::memcpy(_core.inl.data, old_ptr, sz);
+            }
+            _core.set_internal_size(sz);
+            deallocate_external(old_ptr, old_cap);
+            return;
+        }
+        const size_type best_cap = round_external_cap(sz);
+        if (best_cap < old_cap) {
+            Char* new_ptr = allocate_external(best_cap);
+            std::memcpy(new_ptr, _core.ext.ptr, sz);
+            Char* old_ptr = _core.ext.ptr;
+            _core.set_external(new_ptr, sz, best_cap);
+            deallocate_external(old_ptr, old_cap);
+        }
+    }
+
+    constexpr void move_assign(small_string_buffer&& other) noexcept {
+        if (_core.is_external()) {
+            deallocate_external(_core.ext.ptr, _core.ext_capacity());
+        }
+        _core.words[0] = std::exchange(other._core.words[0], 0);
+        _core.words[1] = std::exchange(other._core.words[1], 0);
+        if constexpr (!core_type::use_std_allocator::value) {
+            using pmr_alloc_t = std::pmr::polymorphic_allocator<Char>;
+            _core.pmr_allocator.~pmr_alloc_t();
+            ::new (&_core.pmr_allocator) pmr_alloc_t(other._core.pmr_allocator);
+        }
+    }
+
+    [[nodiscard, gnu::always_inline]] auto is_inline() const noexcept -> bool { return _core.is_inline(); }
+    [[nodiscard, gnu::always_inline]] auto is_external() const noexcept -> bool { return _core.is_external(); }
     [[nodiscard, gnu::always_inline]] auto idle_capacity() const noexcept -> size_type { return _core.idle_capacity(); }
 
     [[nodiscard, gnu::always_inline]] auto get_capacity_and_size() const noexcept -> capacity_and_size<size_type> {
@@ -702,6 +619,7 @@ class small_string_buffer
     }
 
     [[nodiscard, gnu::always_inline]] constexpr auto end() noexcept -> Char* { return _core.end_ptr(); }
+    [[nodiscard, gnu::always_inline]] constexpr auto end() const noexcept -> const Char* { return _core.end_ptr(); }
     [[nodiscard, gnu::always_inline]] constexpr auto size() const noexcept -> size_type { return _core.size(); }
     [[nodiscard, gnu::always_inline]] constexpr auto capacity() const noexcept -> size_type { return _core.capacity(); }
 
@@ -711,13 +629,6 @@ class small_string_buffer
         } else {
             return _core.pmr_allocator;
         }
-    }
-
-    template <size_type Size>
-    constexpr void static_assign(Char ch) {
-        static_assert(Size > 0 and Size <= core_type::internal_buffer_size(), "the size should be greater than 0");
-        std::memset(get_buffer(), ch, Size);
-        set_size(Size);
     }
 
     [[gnu::always_inline]] constexpr void init_from_bytes(const Char* s, size_t count) {
@@ -755,35 +666,6 @@ class small_string_buffer
             return;
         }
         init_from_bytes(other._core.ext.ptr, other._core.ext.size);
-    }
-
-    [[gnu::always_inline]] void append_bytes(const Char* s, size_type add) {
-        if (_core.is_external()) {
-            const size_type old_size = _core.ext.size;
-            const size_t next_size = safe::checked_add_or_trap(old_size, add);
-            if (next_size <= _core.ext_capacity()) [[likely]] {
-                Char* dst = _core.ext.ptr + old_size;
-                std::memcpy(dst, s, add);
-                _core.ext.size = safe::narrow_or_trap<size_type>(next_size);
-                if constexpr (NullTerminated) {
-                    dst[add] = '\0';
-                }
-                return;
-            }
-        } else {
-            const size_type old_size = _core.inl.size_and_flag;
-            const size_t next_size = safe::checked_add_or_trap(old_size, add);
-            if (next_size <= core_type::internal_buffer_size()) [[likely]] {
-                Char* dst = _core.inl.data + old_size;
-                std::memcpy(dst, s, add);
-                _core.inl.size_and_flag = safe::narrow_or_trap<uint8_t>(next_size);
-                if constexpr (NullTerminated) {
-                    dst[add] = '\0';
-                }
-                return;
-            }
-        }
-        grow_and_append(s, add);
     }
 
     [[nodiscard, gnu::always_inline]] auto equals(const small_string_buffer& rhs) const noexcept -> bool {

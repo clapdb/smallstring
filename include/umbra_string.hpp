@@ -734,16 +734,10 @@ class basic_umbra_string_builder
     using string_type = basic_umbra_string<Char, Traits, NullTerminated>;
 
     explicit basic_umbra_string_builder(std::pmr::memory_resource* scratch = std::pmr::get_default_resource()) noexcept
-        : _mr(scratch), _ext(nullptr), _size(0), _cap(kStackCap) {}
+        : _mr(scratch) {}
 
     template <umbra_arena_like Arena>
-    explicit basic_umbra_string_builder(Arena& arena) noexcept {
-        _mr = nullptr;
-        _ext = nullptr;
-        _size = 0;
-        _cap = kStackCap;
-        _mr = arena.get_memory_resource();
-    }
+    explicit basic_umbra_string_builder(Arena& arena) noexcept : _mr(arena.get_memory_resource()) {}
 
     ~basic_umbra_string_builder() noexcept {
         if (_ext != nullptr) {
